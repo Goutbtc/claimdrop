@@ -136,7 +136,7 @@ export const api = {
     async () => { const d = await request(`/api/campaigns/${encodeURIComponent(id)}`); return normCampaign(d.campaign || d, d.recipients); },
     () => {
       const c = mockCampaigns().find((x) => x.id === id);
-      if (!c) { const e = new Error('Campaign not found in demo data.'); e.kind = 'http'; e.status = 404; throw e; }
+      if (!c) { const e = new Error('Campaign not in demo data.'); e.kind = 'http'; e.status = 404; throw e; }
       return normCampaign(c, c.recipients.map(({ claimCode, claimUrl, ...r }) => r)); // codes never re-shown
     },
   ),
@@ -254,13 +254,13 @@ function findMock(ref) {
 }
 function mockClaimPreview(ref) {
   const hit = findMock(ref);
-  if (!hit) { const e = new Error('That claim code isn’t in the demo data. Try demo-claim.'); e.kind = 'http'; e.status = 404; throw e; }
+  if (!hit) { const e = new Error('Code not in demo data. Try demo-claim.'); e.kind = 'http'; e.status = 404; throw e; }
   const { campaign: c, recipient: r } = hit;
   return normClaim({ status: r.status, name: r.name, amount: r.amount, asset: c.asset, expiresAt: c.expiresAt, account: r.account, simulated: true });
 }
 async function mockClaimExecute(ref) {
   const hit = findMock(ref);
-  if (!hit) { const e = new Error('That claim code isn’t in the demo data.'); e.kind = 'http'; e.status = 404; throw e; }
+  if (!hit) { const e = new Error('Code not in demo data.'); e.kind = 'http'; e.status = 404; throw e; }
   const { campaign: c, recipient: r } = hit;
   if (r.status !== 'pending') { const e = new Error(`This payment is already ${r.status}.`); e.kind = 'http'; e.status = 409; throw e; }
   await sleep(2600);
@@ -269,7 +269,7 @@ async function mockClaimExecute(ref) {
     status: 'claimed', name: r.name, amount: r.amount, asset: c.asset, expiresAt: c.expiresAt,
     account: r.account, txHash: r.claimTx, explorer: null, simulated: true,
     recipientSecret: 'S' + fakeAcct(43).slice(1),
-    warning: 'Demo secret — save your real secret key somewhere safe; anyone with the claim link or this secret can spend the funds.',
+    warning: 'Demo secret. Anyone with link/secret can spend.',
   });
 }
 function mockCreate(payload, recipients) {
@@ -300,14 +300,14 @@ function mockReclaim(id) {
 function mockProof() {
   const txs = [];
   for (const c of mockCampaigns()) {
-    txs.push({ label: `Campaign funded — ${c.title}`, hash: fakeHash(c.id.charCodeAt(1)), explorer: null, ledger: null });
+    txs.push({ label: `Funded — ${c.title}`, hash: fakeHash(c.id.charCodeAt(1)), explorer: null, ledger: null });
     for (const r of c.recipients.filter((x) => x.status === 'claimed')) {
-      txs.push({ label: `Claim by ${r.name} (sponsored, one tx)`, hash: r.claimTx, explorer: null, ledger: null });
+      txs.push({ label: `Claim — ${r.name}`, hash: r.claimTx, explorer: null, ledger: null });
     }
   }
   return {
     available: true, network: 'testnet', generatedAt: iso(Date.now()), asset: 'XLM', accounts: {}, txs,
-    checks: { 'demo data': 'sample hashes — not on-chain' },
-    notes: ['Demo data: the server was unreachable, so this proof list is illustrative only.'],
+    checks: { 'demo data': 'sample hashes, not on-chain' },
+    notes: ['Demo data — illustrative only.'],
   };
 }
