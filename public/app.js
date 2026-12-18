@@ -112,6 +112,10 @@ async function refreshStatus() {
     } else if (h.mode === 'demo-simulated') {
       banner.innerHTML = '<strong>Demo-simulated mode</strong> — the server has no sponsor key configured, so flows are simulated locally. Hashes are digests, not on-chain transactions.';
       banner.hidden = false;
+    } else if (h.autoSponsor) {
+      const caps = h.caps ? ` Demo caps: max ${h.caps.maxRecipients} recipients, ${h.caps.maxAmountPerRecipient} per recipient, ${h.caps.maxTotal} per campaign.` : '';
+      banner.innerHTML = `<strong>Hosted testnet demo</strong> — real Stellar testnet transactions, but the sponsor is auto-generated and Friendbot-funded (testnet only, valueless). Anyone can create a small demo campaign.${caps}`;
+      banner.hidden = false;
     } else banner.hidden = true;
     $('[data-status-campaigns]').textContent = campaigns.length || '—';
     $('[data-status-claimed]').textContent = campaigns.length ? `${totals.claimed} claimed · ${totals.pending} pending` : '—';

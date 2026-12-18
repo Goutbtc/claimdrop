@@ -36,12 +36,14 @@ export function simulatedChain(assetCode = "CDROP") {
   };
 }
 
-export function testnetChain({ sponsorSecret, assetCode = "CDROP", horizonUrl } = {}) {
+export function testnetChain({ sponsorSecret, assetCode = "CDROP", horizonUrl, autoSponsor = false, caps = null } = {}) {
   const sponsorKp = StellarSdk.Keypair.fromSecret(sponsorSecret); // throws on malformed secret
   const server = horizonServer(horizonUrl);
   const asset = makeAsset(assetCode, sponsorKp.publicKey());
   return {
     mode: "testnet",
+    autoSponsor,
+    caps: autoSponsor ? caps : null,
     asset: { code: assetCode, issuer: assetCode === "XLM" ? null : sponsorKp.publicKey() },
     sponsor: sponsorKp.publicKey(),
     async createBalances(items, expiresAtSec) {
@@ -69,6 +71,12 @@ export class ClaimDropService {
     // bypassed by IP rotation, and every fee-bump/claim tx costs the sponsor a
     // fee even when the inner tx fails (e.g. pay to a no-trustline destination).
     this._globalLimiter = new RateLimiter({ limit: 120, windowMs: 10 * 60_000, now });
+    // Auto-sponsor hosted demo: campaign creation may be open (no ADMIN_TOKEN),
+    // so bound it per-IP and globally — each campaign spends sponsor fees and
+    // locks sponsored reserves. Only active when chain.caps is set.
+    const caps = chain?.caps;
+    this._campaignIpLimiter = caps ? new RateLimiter({ limit: caps.campaignsPerIpPerHour, windowMs: 60 * 60_000, now }) : null;
+    this._campaignGlobalLimiter = caps ? new RateLimiter({ limit: caps.campaignsGlobalPerDay, windowMs: 24 * 60 * 60_000, now }) : null;
     this._inFlight = new Set(); // recipientIds with a claim/pay tx in flight (double-submit guard)
   }
 
@@ -76,14 +84,18 @@ export class ClaimDropService {
     return {
       ok: true, service: "claimdrop", mode: this.chain.mode, network: "testnet",
       asset: this.chain.asset, sponsor: this.chain.sponsor,
+      autoSponsor: !!this.chain.autoSponsor,
+      caps: this.chain.caps ?? null,
       time: new Date(this.now()).toISOString(),
       warning: this.chain.mode === "demo-simulated"
         ? "Demo simulation: no on-chain transactions. Set SPONSOR_SECRET (testnet) for real testnet mode."
-        : "Stellar testnet only. Claim links are bearer credentials — anyone with a link can claim.",
+        : this.chain.autoSponsor
+          ? "Hosted testnet demo: sponsor is auto-generated and Friendbot-funded (testnet only, valueless). Anyone can create small demo campaigns within caps. Claim links are bearer credentials — anyone with a link can claim."
+          : "Stellar testnet only. Claim links are bearer credentials — anyone with a link can claim.",
     };
   }
 
-  async createCampaign({ title, csv, expiryDays, expiresAt, assetCode } = {}) {
+  async createCampaign({ title, csv, expiryDays, expiresAt, assetCode, ip } = {}) {
     if (typeof title !== "string" || !title.trim() || title.trim().length > 80) {
       throw new ApiError(400, "title is required (max 80 characters)");
     }
@@ -105,6 +117,31 @@ export class ClaimDropService {
 
     const { recipients: parsed, errors } = parseRecipientsCsv(csv);
     if (errors.length) throw new ApiError(400, "CSV validation failed — nothing was created", { rowErrors: errors });
+
+    // Hosted auto-sponsor demo caps + creation rate limits. Checked after CSV
+    // validation (bad input must not burn quota) and before any chain call
+    // (a valid attempt that reaches the sponsor counts, success or failure).
+    const caps = this.chain.caps;
+    if (caps) {
+      if (parsed.length > caps.maxRecipients) {
+        throw new ApiError(400, `hosted demo cap: max ${caps.maxRecipients} recipients per campaign`);
+      }
+      const maxEach = amountToStroops(caps.maxAmountPerRecipient);
+      const maxTotal = amountToStroops(caps.maxTotal);
+      let total = 0n;
+      for (const r of parsed) {
+        if (BigInt(r.stroops) > maxEach) throw new ApiError(400, `hosted demo cap: max ${caps.maxAmountPerRecipient} ${this.chain.asset.code} per recipient`);
+        total += BigInt(r.stroops);
+      }
+      if (total > maxTotal) throw new ApiError(400, `hosted demo cap: max ${caps.maxTotal} ${this.chain.asset.code} per campaign`);
+      if (expiresAtMs > nowMs + caps.maxExpiryDays * 86_400_000) {
+        throw new ApiError(400, `hosted demo cap: expiry max ${caps.maxExpiryDays} days`);
+      }
+      const perIp = this._campaignIpLimiter.check(`campaign:${ip ?? "unknown"}`);
+      if (!perIp.ok) throw new ApiError(429, "too many demo campaigns from this address — wait and try again", { retryAfterSeconds: perIp.retryAfterSeconds });
+      const global = this._campaignGlobalLimiter.check("campaign:global");
+      if (!global.ok) throw new ApiError(429, "demo campaign limit reached for today — try again later", { retryAfterSeconds: global.retryAfterSeconds });
+    }
 
     // Generate codes + derived recipient accounts. Raw codes live only in this response.
     const prepared = parsed.map((r) => {

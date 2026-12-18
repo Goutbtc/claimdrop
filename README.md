@@ -114,6 +114,45 @@ Other commands: `npm test` (unit/integration tests),
 `npm run proof -- --force` (fresh sponsor + fresh real testnet proof run,
 writes `data/proof.json`).
 
+## Hosting a live demo (Railway)
+
+A hosted demo needs a sponsor secret, but a secret should never be pasted
+through chat or a browser. So hosting uses **auto-sponsor mode**: the server
+generates its own **testnet-only** sponsor keypair on first boot,
+Friendbot-funds it, and persists the secret only inside the data dir
+(`sponsor-auto.json`, mode `0600`, gitignored). Restarts reuse it, so the
+CDROP issuer stays stable — as long as the volume survives. If the volume is
+wiped, a fresh sponsor/issuer is generated and old pending claims can no
+longer be claimed (the UI and `/api/health` label this mode honestly:
+`autoSponsor: true`, banner in the UI).
+
+Railway setup:
+
+1. New service from the GitHub repo. Start command: `npm start`
+   (Railway sets `PORT` itself).
+2. Attach a **volume** mounted at `/data`.
+3. Set variables:
+   - `HOST=0.0.0.0`
+   - `CLAIMDROP_AUTO_SPONSOR=1`
+   - `CLAIMDROP_DATA_DIR=/data`
+   - `TRUST_PROXY=1` (Railway proxy — per-IP rate limits use
+     `X-Forwarded-For`; only set behind a trusted proxy)
+   - `ADMIN_TOKEN=<choose a long random value>` — optional but recommended:
+     if set, sender endpoints (create/list/reclaim) require the
+     `x-admin-token` header. If unset, anyone can create demo campaigns
+     within the caps below.
+4. Deploy, then check `GET /api/health` → `mode:"testnet"`,
+   `autoSponsor:true`, and the sponsor address. Create a small campaign and
+   claim it to verify end to end.
+
+Demo caps in auto mode (protect the Friendbot-funded sponsor from drain):
+max 20 recipients, 100 CDROP per recipient, 500 per campaign, 30-day max
+expiry, 10 campaigns/IP/hour, 60 campaigns/day globally. Claim/pay already
+have per-IP + global rate limits. `SPONSOR_SECRET` wins over auto mode if
+both are set (caps then off, and a public bind without `ADMIN_TOKEN` is
+refused). Default local clone behaviour is unchanged: no secret and no auto
+flag = `demo-simulated`.
+
 ## API
 
 All JSON. Errors are `{error: "human message"}` (plus optional
@@ -122,7 +161,7 @@ All JSON. Errors are `{error: "human message"}` (plus optional
 
 | Endpoint | Who | What |
 |---|---|---|
-| `GET /api/health` | public | `{ok, service, mode, network:"testnet", asset:{code,issuer\|null}, sponsor\|null, time, warning}` |
+| `GET /api/health` | public | `{ok, service, mode, network:"testnet", asset:{code,issuer\|null}, sponsor\|null, autoSponsor, caps\|null, time, warning}` |
 | `POST /api/campaigns` | sender | Create from `{title, csv, expiryDays? \| expiresAt?, assetCode?}`. 201 with campaign summary + recipients including `claimCode`/`claimUrl` **once only**. 400 with `rowErrors` if any CSV row is invalid (nothing created). |
 | `GET /api/campaigns` | sender | Dashboard list: per-campaign counts (`total/claimed/pending/expired/reclaimed`) and amounts. |
 | `GET /api/campaigns/:id` | sender | Campaign detail + recipients (status, account, balanceId, claim/reclaim tx). No codes or code hashes. |
@@ -199,7 +238,8 @@ Mocked or absent in this demo:
   and sent manually; no SMS/WhatsApp/email integration.
 - **No sender login by default.** Anyone who can open the dashboard can
   create campaigns and reclaim, unless `ADMIN_TOKEN` is set. One demo
-  sender/sponsor key lives in server env.
+  sender/sponsor key lives in server env — or, in hosted auto-sponsor
+  mode, is auto-generated testnet-only and stored in the data volume.
 - **Sponsorship is revocable by the sponsor** at protocol level; this demo
   never revokes, but a production service must commit to that or fund the
   recipient's reserve. Sponsorship is also a reserve liability on the
@@ -217,7 +257,7 @@ sponsor solvency monitoring and abuse limits.
 192-bit CSPRNG claim codes, SHA-256 at rest (timing-safe compare), fragment
 links, codes shown once, no auto-claim on page load, single-use claim with
 on-chain single-claim as backstop, rate-limited claim endpoints, contacts
-never written on-chain, secrets only via env, testnet passphrase hardcoded
+never written on-chain, secrets only via env or the auto-sponsor data-dir file (0600), testnet passphrase hardcoded
 so the app cannot run against mainnet.
 
 ## Stellar references

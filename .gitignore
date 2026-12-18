@@ -10,3 +10,7 @@ data/*
 *.pem
 *.key
 .DS_Store
+
+# Auto-sponsor secret (hosted demo) — data dir only, never commit
+sponsor-auto.json
+sponsor-auto.json.corrupt-*

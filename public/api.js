@@ -122,7 +122,7 @@ export const api = {
     async () => {
       const d = await request('/api/health');
       state.mode = str(d.mode, 'demo-simulated'); state.network = str(d.network, 'testnet');
-      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null };
+      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: d.caps || null };
     },
     () => ({ ok: true, mode: 'demo-simulated', network: 'testnet', asset: 'XLM', sponsor: null }),
   ),

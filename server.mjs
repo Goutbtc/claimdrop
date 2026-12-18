@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store } from "./src/store.mjs";
 import { ClaimDropService, ApiError, simulatedChain, testnetChain } from "./src/service.mjs";
+import { resolveAutoSponsor, AUTO_CAPS } from "./src/autosponsor.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4175);
@@ -20,6 +21,7 @@ const PUBLIC_DIR = path.join(dir, "public");
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || null;
 const ASSET_CODE = process.env.ASSET_CODE || "CDROP";
 
+const AUTO_SPONSOR = process.env.CLAIMDROP_AUTO_SPONSOR === "1";
 let chain;
 if (process.env.SPONSOR_SECRET) {
   try {
@@ -28,12 +30,27 @@ if (process.env.SPONSOR_SECRET) {
     console.error("[claimdrop] SPONSOR_SECRET is not a valid Stellar secret key — refusing to start");
     process.exit(1);
   }
+  if (AUTO_SPONSOR) console.log("[claimdrop] SPONSOR_SECRET is set — it wins over CLAIMDROP_AUTO_SPONSOR (auto mode off, no demo caps)");
+} else if (AUTO_SPONSOR) {
+  // Hosted demo: generate/reuse a testnet-only sponsor persisted in DATA_DIR
+  // (mount a volume there). Secret never travels via env/chat/browser.
+  let auto;
+  try {
+    auto = await resolveAutoSponsor({ dataDir: DATA_DIR, horizonUrl: process.env.HORIZON_URL });
+  } catch (e) {
+    console.error(`[claimdrop] auto-sponsor setup failed (${e.message}) — check CLAIMDROP_DATA_DIR is writable (volume mounted?)`);
+    process.exit(1);
+  }
+  chain = testnetChain({ sponsorSecret: auto.secret, assetCode: ASSET_CODE, horizonUrl: process.env.HORIZON_URL, autoSponsor: true, caps: AUTO_CAPS });
 } else {
   chain = simulatedChain(ASSET_CODE);
 }
-if (!isLocalHost && chain.mode === "testnet" && !ADMIN_TOKEN) {
-  console.error("[claimdrop] refusing to start: HOST is not localhost, SPONSOR_SECRET is set, but ADMIN_TOKEN is unset — anyone could create campaigns and drain the sponsor. Set ADMIN_TOKEN.");
+if (!isLocalHost && chain.mode === "testnet" && !ADMIN_TOKEN && !chain.autoSponsor) {
+  console.error("[claimdrop] refusing to start: HOST is not localhost, SPONSOR_SECRET is set, but ADMIN_TOKEN is unset — anyone could create campaigns and drain the sponsor. Set ADMIN_TOKEN (or use CLAIMDROP_AUTO_SPONSOR=1 for a capped hosted demo).");
   process.exit(1);
+}
+if (!isLocalHost && chain.autoSponsor && !ADMIN_TOKEN) {
+  console.log("[claimdrop] hosted auto-sponsor demo: campaign creation is OPEN within demo caps + rate limits (set ADMIN_TOKEN to gate sender endpoints)");
 }
 const service = new ClaimDropService({ store: new Store(DATA_DIR), chain });
 
@@ -82,6 +99,14 @@ function requireAdmin(req) {
 }
 
 function clientIp(req) {
+  // Behind a hosting proxy (Railway) the socket address is the proxy, which
+  // would collapse per-IP rate limits into one bucket. TRUST_PROXY=1 opts in
+  // to X-Forwarded-For — only set it when a trusted proxy sets that header,
+  // otherwise clients can spoof it to dodge per-IP limits (global caps remain).
+  if (process.env.TRUST_PROXY === "1") {
+    const xff = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+    if (xff) return xff;
+  }
   return req.socket.remoteAddress ?? "unknown";
 }
 
@@ -91,13 +116,16 @@ async function handleApi(req, res, url) {
   try {
     if (method === "GET" && url.pathname === "/api/health") return sendJson(res, 200, service.health());
     if (method === "GET" && url.pathname === "/api/proof") {
-      const proofFile = path.join(DATA_DIR, "proof.json");
+      // DATA_DIR may be a fresh volume (hosting); fall back to the proof
+      // bundled with the repo so the Proof view works on a hosted demo.
+      const candidates = [path.join(DATA_DIR, "proof.json"), path.join(dir, "data", "proof.json")];
+      const proofFile = candidates.find((f) => fs.existsSync(f)) ?? candidates[0];
       if (!fs.existsSync(proofFile)) return sendJson(res, 200, { available: false, note: "Run `npm run proof` to generate real testnet proof." });
       return sendJson(res, 200, { available: true, ...JSON.parse(fs.readFileSync(proofFile, "utf8")) });
     }
     if (method === "POST" && url.pathname === "/api/campaigns") {
       requireAdmin(req);
-      return sendJson(res, 201, await service.createCampaign(await readJsonBody(req)));
+      return sendJson(res, 201, await service.createCampaign({ ...(await readJsonBody(req)), ip: clientIp(req) }));
     }
     if (method === "GET" && url.pathname === "/api/campaigns") {
       requireAdmin(req);
@@ -172,5 +200,7 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`[claimdrop] http://${HOST}:${PORT} mode=${chain.mode} network=testnet asset=${chain.asset.code}${chain.sponsor ? ` sponsor=${chain.sponsor}` : ""}`);
   if (chain.mode === "demo-simulated") console.log("[claimdrop] DEMO SIMULATION — set SPONSOR_SECRET (testnet) for real testnet transactions");
-  if (!ADMIN_TOKEN) console.log("[claimdrop] ADMIN_TOKEN unset — sender endpoints open (local demo only)");
+  if (!ADMIN_TOKEN) console.log(chain.autoSponsor
+    ? "[claimdrop] ADMIN_TOKEN unset — sender endpoints open within auto-demo caps"
+    : "[claimdrop] ADMIN_TOKEN unset — sender endpoints open (local demo only)");
 });
