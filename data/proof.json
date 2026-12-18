@@ -1,0 +1,106 @@
+{
+  "available": true,
+  "network": "testnet",
+  "generatedAt": "2026-12-18T22:49:06.121Z",
+  "horizon": "https://horizon-testnet.stellar.org",
+  "asset": {
+    "code": "CDROP",
+    "issuer": "GASP3N6TWVFSRG2DWVR5OJLKDAIG6RAAFB4W2VR3LSOG7PHHVRRPT7YE"
+  },
+  "accounts": {
+    "sponsorIssuer": "GASP3N6TWVFSRG2DWVR5OJLKDAIG6RAAFB4W2VR3LSOG7PHHVRRPT7YE",
+    "adaClaimed": "GAD5SLZQIFDHUXDP3HLMS4WVOS5XS6XROPO4GMP5WIXMLPLMY4XLFPE7",
+    "gracePending": "GBWEZGKBZOUCDRADU62LBPHKAIWKRE6FRNMC3YBZWYTX2UE3ZJ5YLBO4",
+    "ngoziExpiredReclaimed": "GCHVTLOPGXO4CBIDHRJVCWAEYSJVQDIVR3WXA7NRNKAN5KMWSDJWNKW2"
+  },
+  "balances": {
+    "ada": "000000005ef6b93c2a67c5c92a87e69a1bd962be7dce3e22aea0c6f595ce0fac3d5e6392",
+    "grace": "00000000e7c7d720568526a647f9586a56add3e4970e8a8b49f3f9d60ea4eef3ab1268ac",
+    "ngozi": "00000000609946b12bcfa1b47ce88105f8c76312691a963a027faac6668948d3a4e9a98f"
+  },
+  "txs": [
+    {
+      "step": "friendbot_sponsor",
+      "hash": "e7dffdec9df1618ce0eec6d1318e074ab38082a01210644ebbbd2dbd6a2505a3",
+      "ledger": null,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/e7dffdec9df1618ce0eec6d1318e074ab38082a01210644ebbbd2dbd6a2505a3",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/e7dffdec9df1618ce0eec6d1318e074ab38082a01210644ebbbd2dbd6a2505a3",
+      "verifiedSuccessful": true
+    },
+    {
+      "step": "batch_create_claimable_balances_ada_grace",
+      "hash": "0f80aa355c3c1a54f2f5323814949a39a571fde45317fcb7234f16141f63e3b0",
+      "ledger": 6322086,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/0f80aa355c3c1a54f2f5323814949a39a571fde45317fcb7234f16141f63e3b0",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/0f80aa355c3c1a54f2f5323814949a39a571fde45317fcb7234f16141f63e3b0",
+      "ops": 2,
+      "balanceIds": [
+        "000000005ef6b93c2a67c5c92a87e69a1bd962be7dce3e22aea0c6f595ce0fac3d5e6392",
+        "00000000e7c7d720568526a647f9586a56add3e4970e8a8b49f3f9d60ea4eef3ab1268ac"
+      ],
+      "verifiedSuccessful": true
+    },
+    {
+      "step": "create_claimable_balance_ngozi_short_expiry",
+      "hash": "eb6f974381be83fd0e800cc1d513e730e4c48055d1dfe6585d601dfb3af437aa",
+      "ledger": 6322087,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/eb6f974381be83fd0e800cc1d513e730e4c48055d1dfe6585d601dfb3af437aa",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/eb6f974381be83fd0e800cc1d513e730e4c48055d1dfe6585d601dfb3af437aa",
+      "balanceIds": [
+        "00000000609946b12bcfa1b47ce88105f8c76312691a963a027faac6668948d3a4e9a98f"
+      ],
+      "expiresAt": "2026-12-18T22:48:49.000Z",
+      "verifiedSuccessful": true
+    },
+    {
+      "step": "sponsored_create_trustline_claim_ada",
+      "hash": "2835ba731827f88b32028361bea7b7fa4aec4bc0fd1c865e059d4cbd3cc4eaa6",
+      "ledger": 6322088,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/2835ba731827f88b32028361bea7b7fa4aec4bc0fd1c865e059d4cbd3cc4eaa6",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/2835ba731827f88b32028361bea7b7fa4aec4bc0fd1c865e059d4cbd3cc4eaa6",
+      "feeCharged": "500",
+      "verifiedSuccessful": true
+    },
+    {
+      "step": "fee_bump_payment_ada_to_sponsor_1_cdrop",
+      "hash": "972298884a601b8ebbddc029a2e7efa4e470bee5e4fc1560cd2c76e315b6f97d",
+      "ledger": 6322089,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/972298884a601b8ebbddc029a2e7efa4e470bee5e4fc1560cd2c76e315b6f97d",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/972298884a601b8ebbddc029a2e7efa4e470bee5e4fc1560cd2c76e315b6f97d",
+      "innerTxHash": "9c2781f70dc9ba9964f80690c8e9d2bb1389ff390ae597e85412ca5704d5e7e2",
+      "feeCharged": "200",
+      "verifiedSuccessful": true
+    },
+    {
+      "step": "expiry_reclaim_ngozi_by_sender",
+      "hash": "0a37d73731f274f375ffbc50175f7057bfa99751e9c9b52ea0f19429e3f3f992",
+      "ledger": 6322098,
+      "explorer": "https://stellar.expert/explorer/testnet/tx/0a37d73731f274f375ffbc50175f7057bfa99751e9c9b52ea0f19429e3f3f992",
+      "horizon": "https://horizon-testnet.stellar.org/transactions/0a37d73731f274f375ffbc50175f7057bfa99751e9c9b52ea0f19429e3f3f992",
+      "balanceIds": [
+        "00000000609946b12bcfa1b47ce88105f8c76312691a963a027faac6668948d3a4e9a98f"
+      ],
+      "verifiedSuccessful": true
+    }
+  ],
+  "checks": {
+    "recipientAccountDidNotExistBeforeClaim": true,
+    "recipientXlmAfterClaim": "0.0000000",
+    "recipientCdropAfterClaim": "25.0000000",
+    "recipientTrustlineSponsoredBySponsor": true,
+    "recipientNumSponsored": 3,
+    "recipientXlmAfterFeeBumpPay": "0.0000000",
+    "recipientCdropAfterFeeBumpPay": "24.0000000",
+    "expiredBalanceReclaimedAndGone": true,
+    "pendingBalanceStillClaimable": true,
+    "allTxsVerifiedSuccessfulOnHorizon": true
+  },
+  "notes": [
+    "Stellar testnet only. CDROP is a valueless test asset issued by the sponsor account.",
+    "Ada had no account before claiming; one sponsored tx created her account (0 XLM), sponsored her CDROP trustline, and claimed 25 CDROP.",
+    "Ada then paid 1 CDROP via fee-bump; her XLM balance stayed 0.0000000.",
+    "Ngozi's balance had a 45-second expiry; after expiry the sender reclaimed it as second claimant (predicate not-before-expiry). No clawback involved.",
+    "Grace's balance remains pending and claimable until its 30-day expiry.",
+    "Claim links are bearer credentials: anyone with a full link can claim. Server stores only SHA-256 of each code."
+  ]
+}

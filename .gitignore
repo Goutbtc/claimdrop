@@ -1,0 +1,12 @@
+node_modules/
+data/*
+!data/proof.json
+.env
+.env.*
+!.env.example
+*.local.json
+*keypair*.json
+.keys*
+*.pem
+*.key
+.DS_Store

@@ -1,0 +1,358 @@
+// ClaimDrop business logic. Chain access goes through an adapter:
+// - real testnet adapter (sponsor secret configured) -> real Stellar testnet txs
+// - simulated adapter (no sponsor secret) -> local simulation, ALWAYS labelled simulated,
+//   fake hashes are SHA-256 digests with no explorer links. Never presented as on-chain.
+import * as StellarSdk from "@stellar/stellar-sdk";
+import { parseRecipientsCsv, amountToStroops, stroopsToAmount } from "./csv.mjs";
+import { generateClaimCode, hashClaimCode, verifyClaimCode, newId, sha256Hex } from "./crypto.mjs";
+import { effectiveStatus, summarizeCampaign, canTransition } from "./state.mjs";
+import { RateLimiter } from "./ratelimit.mjs";
+import {
+  horizonServer, makeAsset, deriveRecipientKeypair, isValidAccountId,
+  createClaimableBalances, claimSponsored, reclaimBalances, feeBumpPayment,
+  explorerTx, horizonErrorDetail,
+} from "./stellar.mjs";
+
+export class ApiError extends Error {
+  constructor(status, message, extra = {}) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+export function simulatedChain(assetCode = "CDROP") {
+  const fakeHash = (label) => sha256Hex(`claimdrop-simulated:${label}:${Date.now()}:${Math.random()}`);
+  return {
+    mode: "demo-simulated",
+    asset: { code: assetCode, issuer: null },
+    sponsor: null,
+    async createBalances(items) {
+      return items.map((it) => ({ balanceId: sha256Hex(`sim-balance:${it.destination}:${it.amount}:${Math.random()}`), txHash: fakeHash("create"), ledger: null }));
+    },
+    async claim() { return { txHash: fakeHash("claim"), ledger: null, sponsoredSetup: true }; },
+    async reclaim(balanceIds) { const txHash = fakeHash("reclaim"); return balanceIds.map((balanceId) => ({ balanceId, txHash, ledger: null })); },
+    async pay() { return { txHash: fakeHash("pay"), innerTxHash: fakeHash("pay-inner"), ledger: null }; },
+  };
+}
+
+export function testnetChain({ sponsorSecret, assetCode = "CDROP", horizonUrl } = {}) {
+  const sponsorKp = StellarSdk.Keypair.fromSecret(sponsorSecret); // throws on malformed secret
+  const server = horizonServer(horizonUrl);
+  const asset = makeAsset(assetCode, sponsorKp.publicKey());
+  return {
+    mode: "testnet",
+    asset: { code: assetCode, issuer: assetCode === "XLM" ? null : sponsorKp.publicKey() },
+    sponsor: sponsorKp.publicKey(),
+    async createBalances(items, expiresAtSec) {
+      return createClaimableBalances({ server, sponsorKp, asset, items, expiresAtSec });
+    },
+    async claim({ recipientKp, balanceId }) {
+      return claimSponsored({ server, sponsorKp, recipientKp, asset, balanceId });
+    },
+    async reclaim(balanceIds) {
+      return reclaimBalances({ server, sponsorKp, balanceIds });
+    },
+    async pay({ recipientKp, destination, amount }) {
+      return feeBumpPayment({ server, sponsorKp, recipientKp, destination, asset, amount });
+    },
+  };
+}
+
+export class ClaimDropService {
+  constructor({ store, chain, now = () => Date.now(), rateLimiter } = {}) {
+    this.store = store;
+    this.chain = chain;
+    this.now = now;
+    this.rateLimiter = rateLimiter ?? new RateLimiter({ limit: 10, windowMs: 10 * 60_000, now });
+    // Global cap on sponsor-fee-spending actions (claim/pay): per-IP limits are
+    // bypassed by IP rotation, and every fee-bump/claim tx costs the sponsor a
+    // fee even when the inner tx fails (e.g. pay to a no-trustline destination).
+    this._globalLimiter = new RateLimiter({ limit: 120, windowMs: 10 * 60_000, now });
+    this._inFlight = new Set(); // recipientIds with a claim/pay tx in flight (double-submit guard)
+  }
+
+  health() {
+    return {
+      ok: true, service: "claimdrop", mode: this.chain.mode, network: "testnet",
+      asset: this.chain.asset, sponsor: this.chain.sponsor,
+      time: new Date(this.now()).toISOString(),
+      warning: this.chain.mode === "demo-simulated"
+        ? "Demo simulation: no on-chain transactions. Set SPONSOR_SECRET (testnet) for real testnet mode."
+        : "Stellar testnet only. Claim links are bearer credentials — anyone with a link can claim.",
+    };
+  }
+
+  async createCampaign({ title, csv, expiryDays, expiresAt, assetCode } = {}) {
+    if (typeof title !== "string" || !title.trim() || title.trim().length > 80) {
+      throw new ApiError(400, "title is required (max 80 characters)");
+    }
+    if (assetCode && assetCode !== this.chain.asset.code) {
+      throw new ApiError(400, `unsupported assetCode "${assetCode}" — this server is configured for ${this.chain.asset.code}`);
+    }
+    const nowMs = this.now();
+    let expiresAtMs;
+    if (expiresAt) {
+      expiresAtMs = Date.parse(expiresAt);
+      if (!Number.isFinite(expiresAtMs)) throw new ApiError(400, "expiresAt must be an ISO date/time");
+    } else {
+      const days = expiryDays === undefined ? 30 : Number(expiryDays);
+      if (!Number.isFinite(days) || days <= 0 || days > 365) throw new ApiError(400, "expiryDays must be between 0 and 365");
+      expiresAtMs = nowMs + days * 86_400_000;
+    }
+    if (expiresAtMs < nowMs + 30_000) throw new ApiError(400, "expiry must be at least 30 seconds in the future");
+    if (expiresAtMs > nowMs + 366 * 86_400_000) throw new ApiError(400, "expiry must be within about a year");
+
+    const { recipients: parsed, errors } = parseRecipientsCsv(csv);
+    if (errors.length) throw new ApiError(400, "CSV validation failed — nothing was created", { rowErrors: errors });
+
+    // Generate codes + derived recipient accounts. Raw codes live only in this response.
+    const prepared = parsed.map((r) => {
+      const code = generateClaimCode();
+      const account = deriveRecipientKeypair(code).publicKey();
+      return { ...r, code, account };
+    });
+
+    let created;
+    try {
+      created = await this.chain.createBalances(
+        prepared.map((r) => ({ destination: r.account, amount: r.amount })),
+        Math.floor(expiresAtMs / 1000),
+      );
+    } catch (e) {
+      throw new ApiError(502, "failed to create claimable balances on testnet — campaign not saved", { detail: horizonErrorDetail(e) });
+    }
+    if (created.length !== prepared.length) throw new ApiError(502, "chain adapter returned wrong number of balances");
+
+    const campaign = {
+      id: newId("cmp_"),
+      title: title.trim(),
+      mode: this.chain.mode,
+      asset: this.chain.asset,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      recipients: prepared.map((r, i) => ({
+        id: newId("rcp_"),
+        name: r.name,
+        contact: r.contact,
+        amount: r.amount,
+        stroops: r.stroops,
+        account: r.account,
+        balanceId: created[i].balanceId,
+        createTx: created[i].txHash,
+        codeHash: hashClaimCode(r.code),
+        status: "pending",
+        claimTx: null, claimedAt: null, reclaimTx: null, reclaimedAt: null,
+        payments: [],
+      })),
+    };
+    this.store.addCampaign(campaign);
+    const simulated = this.chain.mode === "demo-simulated";
+    return {
+      campaign: summarizeCampaign(campaign, nowMs),
+      simulated,
+      warning: "Claim codes/links below are shown ONCE. Anyone with a full link can claim that recipient's funds — send each link only to its recipient.",
+      recipients: campaign.recipients.map((r, i) => ({
+        id: r.id, name: r.name, contact: r.contact, amount: r.amount, status: "pending",
+        account: r.account, balanceId: r.balanceId, createTx: r.createTx,
+        explorer: simulated ? null : explorerTx(r.createTx),
+        claimCode: prepared[i].code,
+        claimUrl: `/claim.html#c=${campaign.id}&r=${r.id}&k=${prepared[i].code}`,
+      })),
+    };
+  }
+
+  listCampaigns() {
+    return { campaigns: this.store.listCampaigns().map((c) => summarizeCampaign(c, this.now())) };
+  }
+
+  getCampaign(id) {
+    const campaign = this.store.getCampaign(id);
+    if (!campaign) throw new ApiError(404, "campaign not found");
+    const nowMs = this.now();
+    const expiresAtMs = Date.parse(campaign.expiresAt);
+    return {
+      campaign: summarizeCampaign(campaign, nowMs),
+      recipients: campaign.recipients.map((r) => ({
+        id: r.id, name: r.name, contact: r.contact, amount: r.amount,
+        status: effectiveStatus(r, expiresAtMs, nowMs),
+        account: r.account, balanceId: r.balanceId,
+        createTx: r.createTx, claimTx: r.claimTx, claimedAt: r.claimedAt,
+        reclaimTx: r.reclaimTx, reclaimedAt: r.reclaimedAt,
+        payments: r.payments,
+      })),
+    };
+  }
+
+  shareCard(id) {
+    const campaign = this.store.getCampaign(id);
+    if (!campaign) throw new ApiError(404, "campaign not found");
+    const s = summarizeCampaign(campaign, this.now());
+    return {
+      title: s.title, asset: s.asset, mode: s.mode, network: "testnet",
+      total: s.total, claimed: s.claimed, pending: s.pending, expired: s.expired, reclaimed: s.reclaimed,
+      totalAmount: s.totalAmount, claimedAmount: s.claimedAmount, expiresAt: s.expiresAt,
+      headline: `${s.claimed}/${s.total} claimed — ${s.claimedAmount} of ${s.totalAmount} ${s.asset.code}`,
+      subline: `ClaimDrop on Stellar testnet · recipients needed 0 XLM and no wallet setup · expires ${s.expiresAt.slice(0, 10)}`,
+    };
+  }
+
+  _findRecipient(campaignId, recipientId) {
+    const campaign = this.store.getCampaign(campaignId);
+    if (!campaign) throw new ApiError(404, "campaign not found");
+    const recipient = campaign.recipients.find((r) => r.id === recipientId);
+    if (!recipient) throw new ApiError(404, "recipient not found");
+    return { campaign, recipient };
+  }
+
+  _authorizeClaim({ campaignId, recipientId, code, ip, action = "preview" }) {
+    // Separate bucket per action: preview+claim+pay used to share one 10/10min
+    // budget, so a few retries (or a claim race) locked the recipient out of
+    // paying. Guessing is still infeasible (192-bit codes).
+    const rl = this.rateLimiter.check(`${action}:${ip ?? "unknown"}:${campaignId}:${recipientId}`);
+    if (!rl.ok) throw new ApiError(429, "too many attempts — wait and try again", { retryAfterSeconds: rl.retryAfterSeconds });
+    if (action === "claim" || action === "pay") {
+      const g = this._globalLimiter.check("global-claim-pay");
+      if (!g.ok) throw new ApiError(429, "too many claims/payments right now — wait and try again", { retryAfterSeconds: g.retryAfterSeconds });
+    }
+    const { campaign, recipient } = this._findRecipient(campaignId, recipientId);
+    if (!verifyClaimCode(code, recipient.codeHash)) throw new ApiError(403, "invalid claim code");
+    return { campaign, recipient };
+  }
+
+  preview({ campaignId, recipientId, code, ip } = {}) {
+    const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "preview" });
+    const status = effectiveStatus(recipient, Date.parse(campaign.expiresAt), this.now());
+    if (status === "claimed") throw new ApiError(409, "already claimed");
+    if (status === "expired" || status === "reclaimed") throw new ApiError(410, "this claim has expired");
+    return {
+      ok: true, name: recipient.name, amount: recipient.amount, asset: campaign.asset,
+      expiresAt: campaign.expiresAt, status, account: recipient.account, mode: campaign.mode,
+      simulated: campaign.mode === "demo-simulated",
+    };
+  }
+
+  async claim({ campaignId, recipientId, code, ip } = {}) {
+    const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "claim" });
+    const nowMs = this.now();
+    const status = effectiveStatus(recipient, Date.parse(campaign.expiresAt), nowMs);
+    if (status === "claimed") throw new ApiError(409, "already claimed");
+    if (status === "expired" || status === "reclaimed") throw new ApiError(410, "this claim has expired");
+    if (!canTransition(recipient.status, "claimed")) throw new ApiError(409, `cannot claim from status ${recipient.status}`);
+
+    const recipientKp = deriveRecipientKeypair(code);
+    if (recipientKp.publicKey() !== recipient.account) throw new ApiError(403, "invalid claim code"); // defence in depth
+    if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a claim for this recipient is already in progress");
+    this._inFlight.add(recipient.id);
+    let result;
+    try {
+      result = await this.chain.claim({ recipientKp, balanceId: recipient.balanceId });
+    } catch (e) {
+      this._inFlight.delete(recipient.id);
+      throw new ApiError(502, "claim transaction failed on testnet — your claim is still pending, try again", { detail: horizonErrorDetail(e) });
+    }
+    this._inFlight.delete(recipient.id);
+    recipient.status = "claimed";
+    recipient.claimTx = result.txHash;
+    recipient.claimedAt = new Date(nowMs).toISOString();
+    this.store.save();
+    const simulated = campaign.mode === "demo-simulated";
+    return {
+      ok: true, status: "claimed", account: recipient.account,
+      amount: recipient.amount, asset: campaign.asset,
+      txHash: result.txHash, explorer: simulated ? null : explorerTx(result.txHash), simulated,
+      recipientSecret: recipientKp.secret(),
+      warning: "Save your secret key now — it controls this account. Your claim link also remains a bearer credential: anyone with it can spend from this account, so keep it private or move funds to your own wallet.",
+    };
+  }
+
+  async pay({ campaignId, recipientId, code, destination, amount, ip } = {}) {
+    const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "pay" });
+    if (recipient.status !== "claimed") throw new ApiError(409, "claim first, then you can pay");
+    if (!isValidAccountId(destination)) throw new ApiError(400, "destination must be a valid Stellar account id (G...)");
+    if (destination === recipient.account) throw new ApiError(400, "destination is your own account");
+    // JSON numbers like 0.0000001 stringify as "1e-7"; normalise via toFixed(7)
+    // so the smallest valid amount is not rejected. Strings pass through.
+    const amountStr = typeof amount === "string" ? amount
+      : typeof amount === "number" && Number.isFinite(amount) ? amount.toFixed(7) : "";
+    const stroops = amountToStroops(amountStr);
+    if (stroops === null || stroops <= 0n) throw new ApiError(400, "amount must be a positive number with max 7 decimals");
+    const paidStroops = recipient.payments.reduce((sum, p) => sum + BigInt(p.stroops), 0n);
+    if (paidStroops + stroops > BigInt(recipient.stroops)) {
+      throw new ApiError(400, `amount exceeds remaining claimed balance (${stroopsToAmount(BigInt(recipient.stroops) - paidStroops)} ${campaign.asset.code})`);
+    }
+    const recipientKp = deriveRecipientKeypair(code);
+    // Same double-submit guard as claim: without it, concurrent pays (e.g. from
+    // two IPs, so per-IP rate limits don't mask it) each pass the balance check
+    // before any payment is recorded — overspending in demo mode and burning
+    // sponsor fee-bump fees on failing inner txs in testnet mode.
+    if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a payment for this recipient is already in progress");
+    this._inFlight.add(recipient.id);
+    let result;
+    try {
+      result = await this.chain.pay({ recipientKp, destination, amount: stroopsToAmount(stroops) });
+    } catch (e) {
+      throw new ApiError(502, "payment transaction failed on testnet", { detail: horizonErrorDetail(e) });
+    } finally {
+      this._inFlight.delete(recipient.id);
+    }
+    recipient.payments.push({
+      destination, amount: stroopsToAmount(stroops), stroops: stroops.toString(),
+      txHash: result.txHash, at: new Date(this.now()).toISOString(),
+    });
+    this.store.save();
+    const simulated = campaign.mode === "demo-simulated";
+    return {
+      ok: true, txHash: result.txHash, innerTxHash: result.innerTxHash ?? null,
+      explorer: simulated ? null : explorerTx(result.txHash), simulated,
+      note: "Fee paid by sponsor via fee-bump — recipient XLM balance stays 0.",
+    };
+  }
+
+  async reclaim(campaignId, { recipientId } = {}) {
+    const campaign = this.store.getCampaign(campaignId);
+    if (!campaign) throw new ApiError(404, "campaign not found");
+    const nowMs = this.now();
+    const expiresAtMs = Date.parse(campaign.expiresAt);
+    const targets = [];
+    const skipped = [];
+    for (const r of campaign.recipients) {
+      if (recipientId && r.id !== recipientId) continue;
+      const status = effectiveStatus(r, expiresAtMs, nowMs);
+      if (status === "expired" && canTransition(r.status, "reclaimed")) targets.push(r);
+      else skipped.push({ recipientId: r.id, reason: status === "pending" ? "not expired yet" : `status is ${status}` });
+    }
+    if (recipientId && !targets.length && !skipped.length) throw new ApiError(404, "recipient not found");
+    let results = [];
+    if (targets.length) {
+      // Guard concurrent reclaims of the same campaign: duplicates each submit
+      // an on-chain reclaim (all but one fail, sponsor still pays the fee).
+      const guardKey = `reclaim:${campaign.id}`;
+      if (this._inFlight.has(guardKey)) throw new ApiError(409, "a reclaim for this campaign is already in progress");
+      this._inFlight.add(guardKey);
+      try {
+        results = await this.chain.reclaim(targets.map((r) => r.balanceId));
+      } catch (e) {
+        throw new ApiError(502, "reclaim transaction failed on testnet — nothing marked reclaimed", { detail: horizonErrorDetail(e) });
+      } finally {
+        this._inFlight.delete(guardKey);
+      }
+      const byBalance = new Map(results.map((x) => [x.balanceId, x]));
+      for (const r of targets) {
+        r.status = "reclaimed";
+        r.reclaimTx = byBalance.get(r.balanceId)?.txHash ?? null;
+        r.reclaimedAt = new Date(nowMs).toISOString();
+      }
+      this.store.save();
+    }
+    const simulated = campaign.mode === "demo-simulated";
+    return {
+      ok: true, simulated,
+      reclaimed: targets.map((r) => ({
+        recipientId: r.id, txHash: r.reclaimTx,
+        explorer: simulated || !r.reclaimTx ? null : explorerTx(r.reclaimTx),
+      })),
+      skipped,
+    };
+  }
+}
