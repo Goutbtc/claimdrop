@@ -325,35 +325,57 @@ export class ClaimDropService {
     };
   }
 
-  listCampaigns() {
-    return { campaigns: this.store.listCampaigns().map((c) => summarizeCampaign(c, this.now())) };
+  // Public redacted view: counts/amounts/statuses/tx hashes/expiry only.
+  // Campaign titles can contain PII ("Payroll for X"), so they are masked;
+  // recipient names/contacts/ids and payment destinations never leave the
+  // server unauthenticated. Claim codes/hashes are never in either view.
+  _redactSummary(summary) {
+    return { ...summary, title: `Campaign ····${String(summary.id).slice(-4)}`, redacted: true };
   }
 
-  getCampaign(id) {
+  listCampaigns({ redacted = false } = {}) {
+    const campaigns = this.store.listCampaigns().map((c) => summarizeCampaign(c, this.now()));
+    return { redacted, campaigns: redacted ? campaigns.map((c) => this._redactSummary(c)) : campaigns };
+  }
+
+  getCampaign(id, { redacted = false } = {}) {
     if (!isCampaignId(id)) throw new ApiError(404, "campaign not found");
     const campaign = this.store.getCampaign(id);
     if (!campaign) throw new ApiError(404, "campaign not found");
     const nowMs = this.now();
     const expiresAtMs = Date.parse(campaign.expiresAt);
+    const summary = summarizeCampaign(campaign, nowMs);
     return {
-      campaign: summarizeCampaign(campaign, nowMs),
-      recipients: campaign.recipients.map((r) => ({
+      redacted,
+      campaign: redacted ? this._redactSummary(summary) : summary,
+      recipients: campaign.recipients.map((r, i) => redacted ? {
+        name: `Recipient ${i + 1}`, amount: r.amount,
+        status: effectiveStatus(r, expiresAtMs, nowMs),
+        account: r.account, balanceId: r.balanceId,
+        createTx: r.createTx, claimTx: r.claimTx, claimedAt: r.claimedAt,
+        reclaimTx: r.reclaimTx, reclaimedAt: r.reclaimedAt,
+        payments: (r.payments ?? []).map((p) => ({
+          amount: p.amount, txHash: p.txHash, at: p.at, status: p.status,
+        })),
+      } : {
         id: r.id, name: r.name, contact: r.contact, amount: r.amount,
         status: effectiveStatus(r, expiresAtMs, nowMs),
         account: r.account, balanceId: r.balanceId,
         createTx: r.createTx, claimTx: r.claimTx, claimedAt: r.claimedAt,
         reclaimTx: r.reclaimTx, reclaimedAt: r.reclaimedAt,
         payments: r.payments,
-      })),
+      }),
     };
   }
 
-  shareCard(id) {
+  shareCard(id, { redacted = false } = {}) {
     if (!isCampaignId(id)) throw new ApiError(404, "campaign not found");
     const campaign = this.store.getCampaign(id);
     if (!campaign) throw new ApiError(404, "campaign not found");
-    const s = summarizeCampaign(campaign, this.now());
+    const raw = summarizeCampaign(campaign, this.now());
+    const s = redacted ? this._redactSummary(raw) : raw;
     return {
+      redacted,
       title: s.title, asset: s.asset, mode: s.mode, network: "testnet",
       total: s.total, claimed: s.claimed, pending: s.pending, expired: s.expired, reclaimed: s.reclaimed,
       totalAmount: s.totalAmount, claimedAmount: s.claimedAmount, expiresAt: s.expiresAt,

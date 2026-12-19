@@ -109,10 +109,12 @@ machine only; hosting needs `HOST=0.0.0.0` plus `ADMIN_TOKEN`, and with a
 sponsor secret set the server refuses a public bind without one),
 `SPONSOR_SECRET` (testnet only),
 `ASSET_CODE` (default `CDROP`, issued by the sponsor; `XLM` for native),
-`ADMIN_TOKEN` (if set, sender endpoints require an `x-admin-token` header.
-Unset on a localhost bind = open local demo. Unset on a non-local bind =
-list/detail/reclaim are disabled with 401 — they expose recipient
-names/contacts, so they are never open to the internet — and campaign
+`ADMIN_TOKEN` (if set, presenting it as `x-admin-token` unlocks the full
+sender view: recipient names/contacts, reclaim, and campaign creation.
+Without it — token unset, or simply not presented — list/detail serve a
+**public redacted dashboard**: counts, amounts, statuses, tx hashes and
+expiry only, campaign titles masked, no names/contacts/codes, and reclaim
+stays locked (401). Unset on a localhost bind = open local demo. Campaign
 creation is open only in capped auto-sponsor demo mode; the create response
 still shows the creator their own claim links once),
 `HORIZON_URL` (default testnet Horizon),
@@ -146,12 +148,13 @@ Railway setup:
    - `TRUST_PROXY=1` (Railway proxy — per-IP rate limits use
      `X-Forwarded-For`; only set behind a trusted proxy)
    - `ADMIN_TOKEN=<choose a long random value>` — optional but recommended:
-     if set, sender endpoints (create/list/detail/reclaim) require the
-     `x-admin-token` header. If unset, anyone can still create demo
-     campaigns within the caps below and claim from their own links (shown
-     once in the create response), but list/detail/reclaim return 401 —
-     they would otherwise expose every sender's recipient names/contacts.
-     Set a token if you want the dashboard/reclaim on a hosted demo.
+     if set, presenting it (`x-admin-token` header, or the dashboard's
+     unlock button) reveals recipient names/contacts and enables reclaim.
+     If unset, anyone can still create demo campaigns within the caps below
+     and claim from their own links (shown once in the create response), and
+     the dashboard stays public-redacted — counts/amounts/statuses/tx
+     hashes/expiry, titles masked, no names/contacts/codes — with reclaim
+     locked. Set a token only if you want the full sender view.
 4. Deploy, then check `GET /api/health` → `mode:"testnet"`,
    `autoSponsor:true`, and the sponsor address. Create a small campaign and
    claim it to verify end to end.
@@ -174,9 +177,9 @@ All JSON. Errors are `{error: "human message"}` (plus optional
 |---|---|---|
 | `GET /api/health` | public | `{ok, service, mode, network:"testnet", asset:{code,issuer\|null}, sponsor\|null, autoSponsor, caps\|null, time, warning}` |
 | `POST /api/campaigns` | sender | Create from `{title, csv, expiryDays? \| expiresAt?, assetCode?}`. 201 with campaign summary + recipients including `claimCode`/`claimUrl` **once only**. 400 with `rowErrors` if any CSV row is invalid (nothing created). |
-| `GET /api/campaigns` | sender | Dashboard list: per-campaign counts (`total/claimed/pending/expired/reclaimed`) and amounts. |
-| `GET /api/campaigns/:id` | sender | Campaign detail + recipients (status, account, balanceId, claim/reclaim tx). No codes or code hashes. |
-| `GET /api/campaigns/:id/share-card` | public | Aggregate only (no names/contacts): counts, amounts, expiry, mode, headline/subline for share-card rendering. |
+| `GET /api/campaigns` | public redacted / sender | Dashboard list: per-campaign counts and amounts. Unauthenticated: `{redacted:true}`, titles masked, no PII. Valid `x-admin-token` (or localhost, no token set): full titles. Wrong token: 401. |
+| `GET /api/campaigns/:id` | public redacted / sender | Campaign detail + recipients (amount, status, account, balanceId, claim/reclaim tx). Unauthenticated: recipients are `Recipient N`, no names/contacts/ids/payment destinations. No codes or code hashes in either view. |
+| `GET /api/campaigns/:id/share-card` | public | Aggregate only (no names/contacts; title masked unless admin): counts, amounts, expiry, mode, headline/subline for share-card rendering. |
 | `POST /api/claim/preview` | recipient | `{campaignId, recipientId, code}` — validate code without claiming. 403 wrong code, 404 unknown, 409 already claimed, 410 expired/reclaimed, 429 rate-limited. |
 | `POST /api/claim` | recipient | Execute the sponsored create + trustline + claim in one tx. Returns tx hash, explorer link (testnet mode only), `simulated` flag, and `recipientSecret` shown once. 409 if already claimed; 502 definitive on-chain failure (claim stays pending); 502 with `ambiguous:true` + tx hash if the outcome could not be confirmed (may have landed — check before retrying); 503 if the tx queue is full (nothing submitted). Ambiguous submits are reconciled by polling Horizon for the pre-captured tx hash, then by balance/account state. Campaign creation that only partially lands returns the partial campaign + its claim codes (`partial:true`) instead of discarding them. |
 | `POST /api/pay` | recipient | `{campaignId, recipientId, code, destination, amount}` — fee-bump payment from the claimed account; sponsor pays the fee, recipient XLM stays 0. 400 bad destination/amount, 409 not claimed yet. |
@@ -253,9 +256,10 @@ Mocked or absent in this demo:
   and sent manually; no SMS/WhatsApp/email integration.
 - **No sender login by default.** Locally, anyone who can open the
   dashboard can create campaigns and reclaim, unless `ADMIN_TOKEN` is set.
-  On a non-local bind without a token, list/detail/reclaim are disabled
-  (401) so recipient PII is never public, and creation is open only within
-  the capped auto-sponsor demo. One demo sender/sponsor key lives in server
+  On a non-local bind without a token, the dashboard is public-redacted
+  (counts/amounts/statuses/tx hashes/expiry, titles masked — recipient PII
+  and claim codes are never public), reclaim is locked (401), and creation
+  is open only within the capped auto-sponsor demo. One demo sender/sponsor key lives in server
   env — or, in hosted auto-sponsor mode, is auto-generated testnet-only and
   stored in the data volume.
 - **Sponsorship is revocable by the sponsor** at protocol level; this demo

@@ -13,10 +13,12 @@ import { resolveAutoSponsor, AUTO_CAPS } from "./src/autosponsor.mjs";
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4175);
 // Localhost by default: sender endpoints are open locally unless ADMIN_TOKEN
-// is set. On a non-local bind, list/detail/reclaim ALWAYS require ADMIN_TOKEN
-// (they expose other senders' recipient names/contacts — with no token set
-// they are disabled, 401), and campaign creation is open only in capped
-// auto-sponsor demo mode; otherwise it requires the token too.
+// is set. On a non-local bind, list/detail serve a PUBLIC REDACTED view
+// (counts/amounts/statuses/tx hashes/expiry; titles masked, no recipient
+// names/contacts/codes) unless a valid ADMIN_TOKEN is presented, which
+// unlocks the full sender view. Reclaim always requires the token (or
+// localhost), and campaign creation is open only in capped auto-sponsor
+// demo mode; otherwise it requires the token too.
 const HOST = process.env.HOST || "127.0.0.1";
 const isLocalHost = ["127.0.0.1", "::1", "localhost"].includes(HOST);
 const DATA_DIR = process.env.CLAIMDROP_DATA_DIR || path.join(dir, "data");
@@ -58,10 +60,10 @@ if (!isLocalHost && chain.mode === "testnet" && !ADMIN_TOKEN && !chain.autoSpons
   process.exit(1);
 }
 if (!isLocalHost && chain.autoSponsor && !ADMIN_TOKEN) {
-  console.log("[claimdrop] hosted auto-sponsor demo: campaign creation is OPEN within demo caps + rate limits; list/detail/reclaim are DISABLED until ADMIN_TOKEN is set (they would expose other senders' recipient PII). Creators still see their own claim links in the create response.");
+  console.log("[claimdrop] hosted auto-sponsor demo: campaign creation is OPEN within demo caps + rate limits; dashboard is public-redacted (no names/contacts/codes), reclaim locked until ADMIN_TOKEN is set. Creators still see their own claim links in the create response.");
 }
 if (!isLocalHost && !chain.autoSponsor && !ADMIN_TOKEN) {
-  console.log("[claimdrop] WARNING: non-local bind without ADMIN_TOKEN — sender endpoints (create/list/detail/reclaim) are disabled (401) until ADMIN_TOKEN is set");
+  console.log("[claimdrop] WARNING: non-local bind without ADMIN_TOKEN — dashboard is public-redacted; create/reclaim disabled (401) until ADMIN_TOKEN is set");
 }
 const service = new ClaimDropService({ store: new Store(DATA_DIR), chain });
 
@@ -124,13 +126,25 @@ function checkAdminToken(req) {
   throw new ApiError(401, "missing or wrong x-admin-token");
 }
 
-// list/detail/reclaim: expose recipient names/contacts (PII), so on any
-// non-local bind they require ADMIN_TOKEN — and with no token configured
-// they are disabled rather than open. Local bind stays open (demo).
+// Full sender view (names/contacts) needs a valid ADMIN_TOKEN, or a local
+// bind with no token configured (demo). Everyone else gets the redacted
+// public view. A WRONG token is a hard 401 (throttled), never a silent
+// downgrade — otherwise the unlock form would appear to accept anything.
+function isAdmin(req) {
+  if (ADMIN_TOKEN) {
+    if (!req.headers["x-admin-token"]) return false;
+    checkAdminToken(req); // throws 401/429 on wrong token
+    return true;
+  }
+  return isLocalHost;
+}
+
+// reclaim moves funds: full admin only, never the redacted public view.
 function requireAdmin(req) {
-  if (ADMIN_TOKEN) return checkAdminToken(req);
-  if (isLocalHost) return;
-  throw new ApiError(401, "admin token required: set ADMIN_TOKEN on the server to enable sender list/detail/reclaim");
+  if (isAdmin(req)) return;
+  throw new ApiError(401, ADMIN_TOKEN
+    ? "missing or wrong x-admin-token"
+    : "admin token required: set ADMIN_TOKEN on the server to enable reclaim");
 }
 
 // create: token-gated when a token is set; open locally, and open on a
@@ -163,7 +177,9 @@ async function handleApi(req, res, url) {
   const parts = url.pathname.split("/").filter(Boolean); // ["api", ...]
   const method = req.method;
   try {
-    if (method === "GET" && url.pathname === "/api/health") return sendJson(res, 200, service.health());
+    if (method === "GET" && url.pathname === "/api/health") {
+      return sendJson(res, 200, { ...service.health(), adminTokenConfigured: !!ADMIN_TOKEN, publicDashboard: "redacted" });
+    }
     if (method === "GET" && url.pathname === "/api/proof") {
       // DATA_DIR may be a fresh volume (hosting); fall back to the proof
       // bundled with the repo so the Proof view works on a hosted demo.
@@ -193,8 +209,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 201, await service.createCampaign({ ...(await readJsonBody(req)), ip: clientIp(req) }));
     }
     if (method === "GET" && url.pathname === "/api/campaigns") {
-      requireAdmin(req);
-      return sendJson(res, 200, service.listCampaigns());
+      return sendJson(res, 200, { ...service.listCampaigns({ redacted: !isAdmin(req) }), adminTokenConfigured: !!ADMIN_TOKEN });
     }
     // Exact segment counts: /api/campaigns/:id/share-card/extra is not a route.
     if (parts[0] === "api" && parts[1] === "campaigns" && parts[2]) {
@@ -204,8 +219,8 @@ async function handleApi(req, res, url) {
       } catch {
         throw new ApiError(400, "malformed campaign id in URL");
       }
-      if (method === "GET" && parts.length === 3) { requireAdmin(req); return sendJson(res, 200, service.getCampaign(id)); }
-      if (method === "GET" && parts.length === 4 && parts[3] === "share-card") return sendJson(res, 200, service.shareCard(id));
+      if (method === "GET" && parts.length === 3) return sendJson(res, 200, { ...service.getCampaign(id, { redacted: !isAdmin(req) }), adminTokenConfigured: !!ADMIN_TOKEN });
+      if (method === "GET" && parts.length === 4 && parts[3] === "share-card") return sendJson(res, 200, service.shareCard(id, { redacted: !isAdmin(req) }));
       if (method === "POST" && parts.length === 4 && parts[3] === "reclaim") {
         requireAdmin(req);
         return sendJson(res, 200, await service.reclaim(id, await readJsonBody(req)));
@@ -294,8 +309,8 @@ server.listen(PORT, HOST, () => {
   console.log(`[claimdrop] http://${HOST}:${PORT} mode=${chain.mode} network=testnet asset=${chain.asset.code}${chain.sponsor ? ` sponsor=${chain.sponsor}` : ""}`);
   if (chain.mode === "demo-simulated") console.log("[claimdrop] DEMO SIMULATION — set SPONSOR_SECRET (testnet) for real testnet transactions");
   if (!ADMIN_TOKEN) console.log(chain.autoSponsor && !isLocalHost
-    ? "[claimdrop] ADMIN_TOKEN unset — campaign creation open within auto-demo caps; list/detail/reclaim disabled (401) until ADMIN_TOKEN is set"
+    ? "[claimdrop] ADMIN_TOKEN unset — campaign creation open within auto-demo caps; dashboard public-redacted, reclaim locked until ADMIN_TOKEN is set"
     : isLocalHost
       ? "[claimdrop] ADMIN_TOKEN unset — sender endpoints open (local demo only)"
-      : "[claimdrop] ADMIN_TOKEN unset — sender endpoints disabled (401) on this non-local bind");
+      : "[claimdrop] ADMIN_TOKEN unset — dashboard public-redacted; create/reclaim disabled (401) on this non-local bind");
 });

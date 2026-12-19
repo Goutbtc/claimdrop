@@ -135,12 +135,12 @@ async function refreshStatus() {
   try {
     const h = await api.health();
     if (seq !== statusSeq) return null; // a newer refresh owns the header
-    // Recipients opening a claim link should not fetch the sender's campaign
-    // list (titles/totals in the ticker), and with ADMIN_TOKEN set that call
-    // 401s — which used to mislabel a healthy server as UNREACHABLE.
+    // Recipients opening a claim link should not fetch the campaign list
+    // (totals in the ticker). Unauthenticated list is redacted server-side
+    // (masked titles, no names/contacts), so the ticker is safe to show.
     let campaigns = [];
     if (!location.hash.includes('k=')) {
-      try { campaigns = await api.campaigns(); } catch { campaigns = []; }
+      try { campaigns = (await api.campaigns()).campaigns; } catch { campaigns = []; }
     }
     if (seq !== statusSeq) return null;
     const totals = {
@@ -224,11 +224,27 @@ const progressBar = (c) => {
     <i class="p-expired" style="width:${clampPct(c.expiredCount, t)}%"></i></div>`;
 };
 
+/* Public redacted view banner: counts/hashes are public, names/contacts/
+ * codes never are. Sender unlocks full view with the server ADMIN_TOKEN. */
+function redactedBanner() {
+  return `<div class="warn-note" style="margin-bottom:18px" role="note">
+    <b>Public view.</b> Counts, amounts, statuses and tx hashes only — recipient
+    names, contacts and claim links are hidden.
+    ${state.adminTokenConfigured
+      ? 'Sender? <button type="button" class="btn small" data-unlock>Enter admin token</button> to unlock names, contacts and reclaim.'
+      : 'Sender? Set <code>ADMIN_TOKEN</code> on the server, then enter it here to unlock names, contacts and reclaim.'}
+  </div>`;
+}
+function wireUnlock(retry) {
+  const b = $('[data-unlock]', app);
+  if (b) b.addEventListener('click', () => viewAdminToken(retry));
+}
+
 /* ================= DASHBOARD ================= */
 async function viewDashboard(token = routeSeq) {
   app.innerHTML = skeleton(6);
-  let campaigns;
-  try { campaigns = await api.campaigns(); }
+  let campaigns, redacted = false;
+  try { ({ campaigns, redacted } = await api.campaigns()); }
   catch (e) {
     if (!isCurrent(token)) return;
     if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewDashboard(t), e); return; }
@@ -278,6 +294,7 @@ async function viewDashboard(token = routeSeq) {
         </div>
       </section>
 
+      ${redacted ? redactedBanner() : ''}
       <section class="stats" aria-label="Totals">
         <div class="stat"><div class="label">Campaigns</div><div class="value" data-count="${campaigns.length}">0</div><div class="sub">${recipients} recipients</div></div>
         <div class="stat claimed"><div class="label">Claimed</div><div class="value" data-count="${claimed}">0</div><div class="sub">${rate}% claimed</div>${miniBar(claimed, recipients)}</div>
@@ -307,6 +324,7 @@ async function viewDashboard(token = routeSeq) {
             <p><a class="btn primary" href="#/create">＋ New campaign</a></p></div>`}
       </section>`;
     wireSort(app, sort, render);
+    wireUnlock((t) => viewDashboard(t));
     animateCounters(app);
   };
   render();
@@ -657,25 +675,26 @@ function viewCreated(c, recipients, token = routeSeq, extra = {}) {
 /* ---- admin token gate (only when server sets ADMIN_TOKEN) ---- */
 function viewAdminToken(retry, cause = null) {
   const token = routeSeq;
-  /* Hosted demo without ADMIN_TOKEN: list/detail/reclaim are DISABLED on
-   * purpose (they would expose every sender's recipient names/contacts) —
-   * no token exists to enter. Say so, and point at what does work. */
-  const disabledOnHost = cause && /set ADMIN_TOKEN/i.test(cause.message || '');
+  /* Reached from the redacted public view's unlock button, or a 401 on
+   * create/reclaim. The public dashboard needs no token; this unlocks the
+   * full sender view (names/contacts/reclaim). */
+  const noTokenOnServer = cause && /set ADMIN_TOKEN/i.test(cause.message || '');
   app.innerHTML = `<div class="claim-wrap"><form class="panel state-box" id="token-form" style="text-align:left">
-    <h2>${disabledOnHost ? 'Dashboard locked on this hosted demo' : 'Admin token'}</h2>
-    ${disabledOnHost ? `<p class="muted">Campaign list, detail and reclaim are disabled here because the operator has not set <code>ADMIN_TOKEN</code> — those pages show recipient names and contacts, so they are never public. There is no token to enter unless you operate this server.</p>
-    <p class="muted">You can still run the full flow: create a campaign (claim links are shown once, to you) and check the on-chain proof.</p>
+    <h2>Admin token</h2>
+    ${noTokenOnServer ? `<p class="muted">This server has no <code>ADMIN_TOKEN</code> set yet, so reclaim stays locked and the dashboard stays in its public redacted view. Operator: set <code>ADMIN_TOKEN</code> on the server, then enter it below.</p>
     <div class="row" style="margin:16px 0">
-      <a class="btn primary" href="#/create">＋ New campaign</a>
+      <a class="btn primary" href="#/dashboard">Public dashboard</a>
       <a class="btn" href="#/proof">On-chain proof</a>
-    </div>
-    <p class="small dim">Operator? Set <code>ADMIN_TOKEN</code> on the server, then enter it below.</p>`
-    : '<p class="muted lede">Sender pages are protected. Token stays in this tab only.</p>'}
+    </div>`
+    : `<p class="muted lede">${cause && cause.status === 401 ? 'That token was rejected. ' : ''}Unlocks recipient names, contacts and reclaim. Token stays in this tab only.</p>
+    <p class="small dim">No token? <button type="button" class="btn small" id="btn-public-view">Continue in public view</button></p>`}
     <label class="field"><span>Admin token</span>
       <input type="password" id="f-token" autocomplete="off" style="width:100%;background:var(--panel-2);border:1px solid var(--line-strong);border-radius:11px;color:var(--text);padding:11px 13px"></label>
     <button class="btn primary big" type="submit">Unlock</button>
   </form></div>`;
   $('#f-token').focus();
+  const pub = $('#btn-public-view');
+  if (pub) pub.addEventListener('click', () => { setAdminToken(''); retry(++routeSeq); });
   let unlocking = false;
   $('#token-form').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -849,7 +868,10 @@ async function viewCampaign(id, token = routeSeq) {
             ? `<a class="hash" href="${esc(txLink(r.txHash, c.mode))}" target="_blank" rel="noopener" title="${esc(r.txHash)}">${esc(shortHash(r.txHash))} ↗</a>`
             : `<span class="hash" title="${esc(r.txHash)}">${esc(shortHash(r.txHash))} <span class="dim">(simulated)</span></span>`)
           : '<span class="dim">—</span>'}</td>
-        <td class="r">${r.status === 'pending' && linkFor(r)
+        <td class="r">${c.redacted ? (r.status === 'claimed'
+          ? `<button type="button" class="btn small" data-card="${esc(r.name)}">Proof card</button>`
+          : '<span class="dim small">hidden</span>')
+        : r.status === 'pending' && linkFor(r)
           ? `<button type="button" class="btn small" data-copy="${esc(linkFor(r))}">Copy link</button>`
           : r.status === 'claimed'
             ? `<button type="button" class="btn small" data-card="${esc(r.id)}">Proof card</button>`
@@ -870,6 +892,7 @@ async function viewCampaign(id, token = routeSeq) {
         </div>
       </div>
 
+      ${c.redacted ? `<div style="margin-top:18px">${redactedBanner()}</div>` : ''}
       <section class="stats" style="margin-top:22px" aria-label="Campaign totals">
         <div class="stat"><div class="label">Locked</div><div class="value num">${fmtAmt(c.totalAmount)} <span style="font-size:16px" class="dim">${esc(c.asset)}</span></div><div class="sub">${c.recipientCount} people</div></div>
         <div class="stat claimed"><div class="label">Claimed</div><div class="value" data-count="${c.claimedCount}">0</div><div class="sub">${c.recipientCount ? Math.round((c.claimedCount / c.recipientCount) * 100) : 0}% claimed</div>${miniBar(c.claimedCount, c.recipientCount)}</div>
@@ -885,8 +908,8 @@ async function viewCampaign(id, token = routeSeq) {
               ${['all', 'claimed', 'pending', 'expired', 'reclaimed'].map((f) =>
                 `<button type="button" class="chip" data-filter="${f}" aria-pressed="${filter === f}">${f[0].toUpperCase() + f.slice(1)}</button>`).join('')}
             </div>
-            ${fresh.length ? '<button type="button" class="btn small" id="btn-copy-all">Copy pending links</button>' : ''}
-            ${c.expiredCount ? '<button type="button" class="btn small" id="btn-reclaim">Reclaim expired</button>' : ''}
+            ${fresh.length && !c.redacted ? '<button type="button" class="btn small" id="btn-copy-all">Copy pending links</button>' : ''}
+            ${c.expiredCount && !c.redacted ? '<button type="button" class="btn small" id="btn-reclaim">Reclaim expired</button>' : ''}
           </div>
         </div>
         <div style="margin:16px 0 4px">${progressBar(c)}
@@ -896,7 +919,9 @@ async function viewCampaign(id, token = routeSeq) {
             <span><i style="background:var(--red)"></i>Expired ${c.expiredCount}</span>
           </div>
         </div>
-        <p class="warn-note" style="margin:14px 0"><b>Link = money.</b> Shown once, hashes only stored. Send privately, never post.</p>
+        ${c.redacted
+          ? '<p class="warn-note" style="margin:14px 0"><b>Public view.</b> Names, contacts and claim links are hidden; reclaim needs the admin token.</p>'
+          : '<p class="warn-note" style="margin:14px 0"><b>Link = money.</b> Shown once, hashes only stored. Send privately, never post.</p>'}
         ${shown.length ? `<div class="table-wrap"><table aria-label="Recipients">
           <thead><tr>
             ${sortHeader('name', 'Name', sort)}
@@ -944,10 +969,11 @@ async function viewCampaign(id, token = routeSeq) {
       ],
     }, 'claimdrop-campaign.png'));
     app.querySelectorAll('[data-card]').forEach((b) => b.addEventListener('click', () => {
-      const r = recipients.find((x) => x.id === b.dataset.card);
+      const r = recipients.find((x) => (x.id || x.name) === b.dataset.card);
       if (r) openCardModal(proofCardFor(c, r), 'claimdrop-proof.png');
     }));
     wireSort(app, sort, render);
+    wireUnlock((t) => viewCampaign(c.id, t));
   };
   render();
 }

@@ -3,8 +3,9 @@
  *   GET  /api/health                 {ok, mode, network, asset:{code,issuer}, sponsor}
  *   POST /api/campaigns              {title, csv, expiryDays, assetCode}
  *                                    -> 201 {campaign, recipients:[{...,claimCode,claimUrl}]} (codes ONCE)
- *   GET  /api/campaigns              {campaigns:[summary]}
- *   GET  /api/campaigns/:id          {campaign, recipients} (no codes)
+ *   GET  /api/campaigns              {redacted, campaigns:[summary]}
+ *   GET  /api/campaigns/:id          {redacted, campaign, recipients} (no codes;
+ *                                    redacted = public view, no names/contacts)
  *   GET  /api/campaigns/:id/share-card
  *   POST /api/claim/preview          {campaignId, recipientId, code}
  *   POST /api/claim                  {campaignId, recipientId, code}
@@ -23,7 +24,7 @@
  * lost mutation response is an UNKNOWN outcome — it may have gone through —
  * and is reported as such, never as a demo success. */
 
-export const state = { mock: false, mode: null, network: 'testnet', liveSeen: false };
+export const state = { mock: false, mode: null, network: 'testnet', liveSeen: false, adminTokenConfigured: false };
 const TIMEOUT_MS = 6000;
 /* Mutation timeouts must exceed the server's bounded worst case, or the
  * client gives up while the server legitimately finishes — the exact
@@ -149,6 +150,7 @@ function normCampaign(c = {}, recipients = null) {
     partial: c.partial === true,
     reclaimedCount: count(c.reclaimed ?? countStatus('reclaimed') ?? 0),
     status: pending > 0 ? 'active' : expired > 0 ? 'closing' : 'complete',
+    redacted: c.redacted === true,
     recipients: recips,
   };
 }
@@ -217,19 +219,30 @@ export const api = {
         }
       }
       state.mode = str(d.mode, 'demo-simulated'); state.network = str(d.network, 'testnet');
-      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: normCaps(d.caps) };
+      state.adminTokenConfigured = d.adminTokenConfigured === true;
+      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: normCaps(d.caps), adminTokenConfigured: state.adminTokenConfigured };
     },
     () => ({ ok: true, mode: 'demo-simulated', network: 'testnet', asset: 'XLM', sponsor: null }),
     { health: true },
   ),
 
   campaigns: () => withFallback(
-    async () => ((await request('/api/campaigns')).campaigns || []).map((c) => normCampaign(c)),
-    () => mockCampaigns().map((c) => normCampaign(c, c.recipients)),
+    async () => {
+      const d = await request('/api/campaigns');
+      state.adminTokenConfigured = d.adminTokenConfigured === true;
+      return { redacted: d.redacted === true, campaigns: (d.campaigns || []).map((c) => normCampaign(c)) };
+    },
+    () => ({ redacted: false, campaigns: mockCampaigns().map((c) => normCampaign(c, c.recipients)) }),
   ),
 
   campaign: (id) => withFallback(
-    async () => { const d = await request(`/api/campaigns/${encodeURIComponent(id)}`); return normCampaign(d.campaign || d, d.recipients); },
+    async () => {
+      const d = await request(`/api/campaigns/${encodeURIComponent(id)}`);
+      state.adminTokenConfigured = d.adminTokenConfigured === true;
+      const c = normCampaign(d.campaign || d, d.recipients);
+      c.redacted = d.redacted === true || c.redacted;
+      return c;
+    },
     () => {
       const c = mockCampaigns().find((x) => x.id === id);
       if (!c) { const e = new Error('Campaign not in demo data.'); e.kind = 'http'; e.status = 404; throw e; }

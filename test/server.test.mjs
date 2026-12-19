@@ -119,10 +119,13 @@ test("local mode: sender endpoints open, Host allowlist, exact routes, static me
   assert.equal(typeof proof.json.available, "boolean");
 });
 
-test("H3: non-local bind without ADMIN_TOKEN — list/detail/reclaim/create disabled, no PII leak", async (t) => {
+test("non-local bind without ADMIN_TOKEN — public redacted dashboard, reclaim/create locked, no PII leak", async (t) => {
   const { port } = await startServer(t, { HOST: "0.0.0.0" });
-  assert.equal((await request(port, { path: "/api/campaigns" })).status, 401);
-  assert.equal((await request(port, { path: "/api/campaigns/cmp_whatever" })).status, 401);
+  const list = await request(port, { path: "/api/campaigns" });
+  assert.equal(list.status, 200);
+  assert.equal(list.json.redacted, true);
+  assert.deepEqual(list.json.campaigns, []);
+  assert.equal((await request(port, { path: "/api/campaigns/cmp_whatever" })).status, 404);
   assert.equal((await jsonPost(port, "/api/campaigns/cmp_whatever/reclaim", {})).status, 401);
   assert.equal((await jsonPost(port, "/api/campaigns", { title: "T", csv: CSV })).status, 401);
   // Public surfaces still work.
@@ -130,7 +133,7 @@ test("H3: non-local bind without ADMIN_TOKEN — list/detail/reclaim/create disa
   assert.equal((await request(port, { path: "/api/campaigns/cmp_whatever/share-card" })).status, 404);
 });
 
-test("H3: non-local auto-sponsor demo without ADMIN_TOKEN — create open within caps, list/detail/reclaim 401", async (t) => {
+test("non-local auto-sponsor demo without ADMIN_TOKEN — create open within caps, dashboard redacted, reclaim 401", async (t) => {
   // Dead local Horizon: auto-sponsor setup degrades (funded=false) without
   // any external network; campaign creation then fails at the chain (502),
   // which still proves it passed auth — while PII endpoints stay locked.
@@ -138,30 +141,44 @@ test("H3: non-local auto-sponsor demo without ADMIN_TOKEN — create open within
     HOST: "0.0.0.0", CLAIMDROP_AUTO_SPONSOR: "1", HORIZON_URL: "https://127.0.0.1:9",
   });
   assert.equal(health.autoSponsor, true);
-  assert.equal((await request(port, { path: "/api/campaigns" })).status, 401);
-  assert.equal((await request(port, { path: "/api/campaigns/cmp_whatever" })).status, 401);
+  assert.equal(health.adminTokenConfigured, false);
+  const list = await request(port, { path: "/api/campaigns" });
+  assert.equal(list.status, 200);
+  assert.equal(list.json.redacted, true);
+  assert.equal((await request(port, { path: "/api/campaigns/cmp_whatever" })).status, 404);
   assert.equal((await jsonPost(port, "/api/campaigns/cmp_whatever/reclaim", {})).status, 401);
   const create = await jsonPost(port, "/api/campaigns", { title: "T", csv: CSV, expiryDays: 7 });
   assert.notEqual(create.status, 401, `create must be open in auto demo, got ${create.status}: ${create.text}`);
   assert.equal(create.status, 502); // chain unreachable, auth passed
 });
 
-test("H3+M3: ADMIN_TOKEN gates sender endpoints; failed attempts throttled", async (t) => {
+test("ADMIN_TOKEN unlocks full view; unauthenticated is redacted; failed attempts throttled", async (t) => {
   const { port } = await startServer(t, { HOST: "0.0.0.0", ADMIN_TOKEN: "test-token-123" });
   const auth = { "x-admin-token": "test-token-123" };
-  assert.equal((await request(port, { path: "/api/campaigns" })).status, 401);
-  assert.equal((await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } })).status, 401);
-  assert.equal((await request(port, { path: "/api/campaigns", headers: auth })).status, 200);
+  const pubList = await request(port, { path: "/api/campaigns" });
+  assert.equal(pubList.status, 200);
+  assert.equal(pubList.json.redacted, true);
+  assert.equal((await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } })).status, 401,
+    "wrong token is a hard 401, never a silent redacted downgrade");
+  const fullList = await request(port, { path: "/api/campaigns", headers: auth });
+  assert.equal(fullList.status, 200);
+  assert.equal(fullList.json.redacted, false);
   assert.equal((await jsonPost(port, "/api/campaigns", { title: "T", csv: CSV })).status, 401);
   const created = await jsonPost(port, "/api/campaigns", { title: "T", csv: CSV }, auth);
   assert.equal(created.status, 201, created.text);
-  assert.equal((await request(port, { path: `/api/campaigns/${created.json.campaign.id}` })).status, 401);
-  assert.equal((await request(port, { path: `/api/campaigns/${created.json.campaign.id}`, headers: auth })).status, 200);
+  const pubDetail = await request(port, { path: `/api/campaigns/${created.json.campaign.id}` });
+  assert.equal(pubDetail.status, 200);
+  assert.equal(pubDetail.json.redacted, true);
+  assert.ok(!pubDetail.text.includes("ada@example.com"), "no contact in redacted detail");
+  const fullDetail = await request(port, { path: `/api/campaigns/${created.json.campaign.id}`, headers: auth });
+  assert.equal(fullDetail.status, 200);
+  assert.equal(fullDetail.json.redacted, false);
+  assert.ok(fullDetail.text.includes("ada@example.com"), "full view shows contact");
 
-  // 4 failures so far (list x2, create, detail); 16 more reach the
+  // 2 failures so far (wrong-token list, unauthenticated create); 18 more reach the
   // 20-failure throttle. Further WRONG tokens get 429, but a CORRECT token
   // is never throttled (failure spray must not lock the real admin out).
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 18; i++) {
     assert.equal((await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } })).status, 401);
   }
   const throttled = await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } });
