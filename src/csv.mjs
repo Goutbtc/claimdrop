@@ -3,6 +3,9 @@
 
 export const LIMITS = {
   maxRows: 500,
+  maxFieldLen: 256, // any single CSV cell; names/contacts/amounts are far smaller
+  maxAmountLen: 24, // chars, checked before BigInt (huge digit strings are a DoS)
+  maxErrors: 50,
   maxAmountStroops: 100_000n * 10_000_000n, // 100,000 units per recipient
   maxTotalStroops: 1_000_000n * 10_000_000n, // 1,000,000 units per campaign
   maxNameLen: 80,
@@ -12,6 +15,9 @@ export const LIMITS = {
 export function amountToStroops(str) {
   if (typeof str !== "string") return null;
   const s = str.trim();
+  // Length cap BEFORE the regex/BigInt: a 900KB digit string must be rejected
+  // cheaply, not converted. 24 chars still allows amounts far above the caps.
+  if (s.length > LIMITS.maxAmountLen) return null;
   if (!/^\d+(\.\d{1,7})?$/.test(s)) return null;
   const [whole, frac = ""] = s.split(".");
   const stroops = BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, "0"));
@@ -62,6 +68,13 @@ export function normalizeContact(contact) {
   return String(contact).trim().toLowerCase().replace(/[\s\-()]/g, "");
 }
 
+// Echoed user input in error messages is truncated: a 100KB "contact" must
+// not come back as a 100KB error response.
+export function truncateEcho(value, max = 40) {
+  const s = String(value);
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
 function validContact(contact) {
   if (contact.length < 3 || contact.length > LIMITS.maxContactLen) return false;
   if (/[\u0000-\u001f]/.test(contact)) return false;
@@ -81,6 +94,9 @@ export function parseRecipientsCsv(text) {
     .filter(({ cells }) => cells.some((c) => c.trim() !== ""));
   if (!nonEmpty.length) return { recipients: [], errors: [{ line: 1, message: "CSV is empty" }] };
 
+  if (nonEmpty[0].cells.some((c) => c.length > LIMITS.maxFieldLen)) {
+    return { recipients: [], errors: [{ line: nonEmpty[0].line, message: `a header field is too long (max ${LIMITS.maxFieldLen} characters)` }] };
+  }
   const header = nonEmpty[0].cells.map((c) => c.trim().toLowerCase());
   const col = {};
   for (const [key, aliases] of Object.entries(HEADER_ALIASES)) {
@@ -99,6 +115,10 @@ export function parseRecipientsCsv(text) {
   const seen = new Map(); // normalized contact -> first line
   let total = 0n;
   for (const { cells, line } of dataRows) {
+    if (cells.some((c) => c.length > LIMITS.maxFieldLen)) {
+      errors.push({ line, message: `a field on this row is too long (max ${LIMITS.maxFieldLen} characters)` });
+      continue;
+    }
     const name = (cells[col.name] ?? "").trim();
     const contact = (cells[col.contact] ?? "").trim();
     const amountRaw = (cells[col.amount] ?? "").trim();
@@ -109,11 +129,11 @@ export function parseRecipientsCsv(text) {
     // Contact is a sender-side label only (nothing is sent to it), so it may be
     // empty — the UI sample rows rely on this. Validate it when present.
     if (contact && !validContact(contact)) {
-      errors.push({ line, message: `invalid contact "${contact}" (use a phone number or email)` }); ok = false;
+      errors.push({ line, message: `invalid contact "${truncateEcho(contact)}" (use a phone number or email)` }); ok = false;
     }
     const stroops = amountToStroops(amountRaw);
     if (stroops === null) {
-      errors.push({ line, message: `invalid amount "${amountRaw}" (positive number, max 7 decimals)` }); ok = false;
+      errors.push({ line, message: `invalid amount "${truncateEcho(amountRaw)}" (positive number, max 7 decimals)` }); ok = false;
     } else if (stroops <= 0n) {
       errors.push({ line, message: "amount must be greater than 0" }); ok = false;
     } else if (stroops > LIMITS.maxAmountStroops) {
@@ -130,6 +150,11 @@ export function parseRecipientsCsv(text) {
   }
   if (!errors.length && total > LIMITS.maxTotalStroops) {
     errors.push({ line: nonEmpty[0].line, message: `campaign total exceeds max of ${stroopsToAmount(LIMITS.maxTotalStroops)}` });
+  }
+  if (errors.length > LIMITS.maxErrors) {
+    const totalErrors = errors.length;
+    errors.length = LIMITS.maxErrors;
+    errors.push({ line: nonEmpty[0].line, message: `…and ${totalErrors - LIMITS.maxErrors} more row errors (fix these first)` });
   }
   return { recipients: errors.length ? [] : recipients, errors };
 }

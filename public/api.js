@@ -16,16 +16,19 @@
  * digests, explorer is null — UI must never present those as on-chain.
  * Sender endpoints may need x-admin-token (sessionStorage 'cd-admin-token').
  *
- * If the server is unreachable entirely (page opened without it), fall back to
- * clearly-labelled DEMO data (state.mock) so the UI can be reviewed. A server
- * that answers with an HTTP error is never masked by mock data:
- * unreachable is not the same as failed, and neither is hidden. */
+ * Mock fallback is ONLY for initial demo detection: a read that cannot reach
+ * any server before one has ever answered. Once a server has answered (live),
+ * unreachable reads surface as errors instead of sample data. Mutations never
+ * mock-succeed after live contact (or without a pre-flight health probe): a
+ * lost mutation response is an UNKNOWN outcome — it may have gone through —
+ * and is reported as such, never as a demo success. */
 
-export const state = { mock: false, mode: null, network: 'testnet' };
+export const state = { mock: false, mode: null, network: 'testnet', liveSeen: false };
 const TIMEOUT_MS = 6000;
 const listeners = new Set();
 export function onMockChange(fn) { listeners.add(fn); }
 function setMock(v) { if (state.mock !== v) { state.mock = v; listeners.forEach((f) => f(v)); } }
+function markLive() { state.liveSeen = true; setMock(false); }
 
 export function setAdminToken(t) {
   try { t ? sessionStorage.setItem('cd-admin-token', t) : sessionStorage.removeItem('cd-admin-token'); } catch { /* private mode */ }
@@ -50,7 +53,9 @@ async function request(path, opts = {}) {
     const err = new Error('unreachable'); err.kind = 'unreachable'; throw err;
   }
   clearTimeout(t);
-  const text = await res.text();
+  let text;
+  try { text = await res.text(); }
+  catch { const e = new Error('unreachable'); e.kind = 'unreachable'; throw e; }
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { /* non-JSON */ }
   if (!res.ok) {
@@ -68,12 +73,36 @@ async function request(path, opts = {}) {
 const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const str = (v, d = '') => (v == null ? d : String(v));
 const assetCode = (a) => (a && typeof a === 'object' ? str(a.code, 'XLM') : str(a, 'XLM'));
+/* Server-supplied URLs are untrusted: explorer links only to stellar.expert
+ * over https; claim links only same-host http(s). Anything else (javascript:,
+ * data:, foreign host, malformed) becomes ''/null — never rendered/copied. */
+export function safeExplorerUrl(v) {
+  try {
+    const u = new URL(str(v));
+    return u.protocol === 'https:' && u.hostname === 'stellar.expert' ? u.href : null;
+  } catch { return null; }
+}
+export function safeClaimUrl(v) {
+  if (!v) return '';
+  try {
+    const u = new URL(str(v), location.origin);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.host === location.host ? u.href : '';
+  } catch { return ''; }
+}
+function normCaps(c) {
+  if (!c || typeof c !== 'object') return null;
+  const pos = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+  const maxRecipients = pos(c.maxRecipients), maxAmountPerRecipient = pos(c.maxAmountPerRecipient), maxTotal = pos(c.maxTotal);
+  if (maxRecipients === null || maxAmountPerRecipient === null || maxTotal === null) return null;
+  return { maxRecipients: Math.trunc(maxRecipients), maxAmountPerRecipient, maxTotal };
+}
+const count = (v) => Math.max(0, Math.trunc(num(v)));
 
 function normRecipient(r = {}) {
   return {
     id: str(r.id), name: str(r.name, 'Recipient'), contact: str(r.contact),
     amount: num(r.amount), status: str(r.status, 'pending').toLowerCase(),
-    claimCode: str(r.claimCode), claimUrl: str(r.claimUrl),
+    claimCode: str(r.claimCode), claimUrl: safeClaimUrl(r.claimUrl),
     account: str(r.account), balanceId: str(r.balanceId),
     txHash: str(r.claimTx ?? r.txHash), reclaimTx: str(r.reclaimTx),
     claimedAt: r.claimedAt ?? null,
@@ -82,9 +111,9 @@ function normRecipient(r = {}) {
 function normCampaign(c = {}, recipients = null) {
   const recips = recipients ? recipients.map(normRecipient)
     : Array.isArray(c.recipients) ? c.recipients.map(normRecipient) : null;
-  const count = (s) => (recips ? recips.filter((r) => r.status === s).length : null);
-  const pending = num(c.pending ?? count('pending') ?? 0);
-  const expired = num(c.expired ?? count('expired') ?? 0);
+  const countStatus = (s) => (recips ? recips.filter((r) => r.status === s).length : null);
+  const pending = count(c.pending ?? countStatus('pending') ?? 0);
+  const expired = count(c.expired ?? countStatus('expired') ?? 0);
   return {
     id: str(c.id), name: str(c.title ?? c.name, 'Untitled campaign'),
     mode: str(c.mode, state.mode || 'demo-simulated'),
@@ -92,10 +121,10 @@ function normCampaign(c = {}, recipients = null) {
     createdAt: c.createdAt ?? null, expiresAt: c.expiresAt ?? null,
     totalAmount: num(c.totalAmount ?? c.total_amount ?? (recips ? recips.reduce((a, r) => a + r.amount, 0) : 0)),
     claimedAmount: num(c.claimedAmount ?? 0),
-    recipientCount: num(c.total ?? c.recipientCount ?? (recips ? recips.length : 0)),
-    claimedCount: num(c.claimed ?? count('claimed') ?? 0),
+    recipientCount: count(c.total ?? c.recipientCount ?? (recips ? recips.length : 0)),
+    claimedCount: count(c.claimed ?? countStatus('claimed') ?? 0),
     pendingCount: pending, expiredCount: expired,
-    reclaimedCount: num(c.reclaimed ?? count('reclaimed') ?? 0),
+    reclaimedCount: count(c.reclaimed ?? countStatus('reclaimed') ?? 0),
     status: pending > 0 ? 'active' : expired > 0 ? 'closing' : 'complete',
     recipients: recips,
   };
@@ -104,15 +133,38 @@ const normClaim = (d = {}) => ({
   status: str(d.status, 'pending').toLowerCase(),
   name: str(d.name), amount: num(d.amount), asset: assetCode(d.asset),
   expiresAt: d.expiresAt ?? null, account: str(d.account),
-  txHash: str(d.txHash), explorer: d.explorer || null,
+  txHash: str(d.txHash), explorer: safeExplorerUrl(d.explorer),
   simulated: d.simulated === true || d.mode === 'demo-simulated',
   recipientSecret: str(d.recipientSecret), warning: str(d.warning),
 });
 
-async function withFallback(realFn, mockFn) {
-  try { const out = await realFn(); setMock(false); return out; }
+async function withFallback(realFn, mockFn, { mutation = false, health = false } = {}) {
+  if (mutation && !state.liveSeen) {
+    /* Demo detection BEFORE sending anything: probe health first (also
+     * re-probes in mock mode, in case a server has since come up). If no
+     * server answers we are in demo review and the mock mutation is honest;
+     * if one answers, the real mutation below must never mock-succeed. */
+    try { await api.health(); } catch { /* http error = server exists; liveSeen set */ }
+  }
+  if (mutation && state.mock) return mockFn();
+  try { const out = await realFn(); markLive(); return out; }
   catch (e) {
-    if (e.kind === 'unreachable') { setMock(true); state.mode = 'demo-simulated'; return mockFn(); }
+    if (e.kind === 'unreachable') {
+      if (mutation) {
+        const err = new Error('Connection lost — outcome unknown. It may or may not have gone through. Check the current state before retrying; do not submit again blindly.');
+        err.kind = 'unknown';
+        throw err;
+      }
+      if (!state.liveSeen && !state.mock && !health) {
+        /* Confirm demo before mocking: one endpoint failing while the server
+         * is up must not flip the UI to sample data. */
+        try { await api.health(); } catch { /* http error = server exists */ }
+        if (state.liveSeen) throw e;
+      }
+      if (!state.liveSeen) { setMock(true); state.mode = 'demo-simulated'; return mockFn(); }
+      throw e; // was live, now unreachable: surface it, never mask with demo data
+    }
+    if (e.kind === 'http') markLive(); // a server answered — not demo mode
     throw e;
   }
 }
@@ -122,9 +174,10 @@ export const api = {
     async () => {
       const d = await request('/api/health');
       state.mode = str(d.mode, 'demo-simulated'); state.network = str(d.network, 'testnet');
-      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: d.caps || null };
+      return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: normCaps(d.caps) };
     },
     () => ({ ok: true, mode: 'demo-simulated', network: 'testnet', asset: 'XLM', sponsor: null }),
+    { health: true },
   ),
 
   campaigns: () => withFallback(
@@ -148,6 +201,7 @@ export const api = {
       return { campaign: normCampaign(d.campaign || {}, d.recipients), recipients: (d.recipients || []).map(normRecipient) };
     },
     () => mockCreate(payload, recipients || []),
+    { mutation: true },
   ),
 
   reclaim: (id, recipientId) => withFallback(
@@ -155,6 +209,7 @@ export const api = {
       method: 'POST', body: JSON.stringify(recipientId ? { recipientId } : {}), timeout: 60000,
     }),
     () => mockReclaim(id),
+    { mutation: true },
   ),
 
   claimPreview: (ref) => withFallback(
@@ -165,14 +220,16 @@ export const api = {
   claimExecute: (ref) => withFallback(
     async () => normClaim(await request('/api/claim', { method: 'POST', body: JSON.stringify(ref), timeout: 90000 })),
     () => mockClaimExecute(ref),
+    { mutation: true },
   ),
 
   pay: (ref) => withFallback(
     async () => {
       const d = await request('/api/pay', { method: 'POST', body: JSON.stringify(ref), timeout: 90000 });
-      return { txHash: str(d.txHash), innerTxHash: str(d.innerTxHash), explorer: d.explorer || null, simulated: d.simulated === true };
+      return { txHash: str(d.txHash), innerTxHash: str(d.innerTxHash), explorer: safeExplorerUrl(d.explorer), simulated: d.simulated === true };
     },
     async () => { await sleep(1400); return { txHash: fakeHash(77), innerTxHash: fakeHash(78), explorer: null, simulated: true }; },
+    { mutation: true },
   ),
 
   proof: () => withFallback(
@@ -184,9 +241,10 @@ export const api = {
         asset: assetCode(d.asset), accounts: d.accounts || {},
         txs: (d.txs || []).map((t) => ({
           label: str(t.step ?? t.label, 'Transaction'), hash: str(t.hash),
-          explorer: t.explorer || null, ledger: t.ledger ?? null,
+          explorer: safeExplorerUrl(t.explorer),
+          ledger: t.ledger != null && Number.isFinite(Number(t.ledger)) ? Number(t.ledger) : null,
         })),
-        checks: d.checks || {}, notes: Array.isArray(d.notes) ? d.notes : [],
+        checks: d.checks && typeof d.checks === 'object' ? d.checks : {}, notes: Array.isArray(d.notes) ? d.notes.map((n) => str(n)) : [],
       };
     },
     () => mockProof(),

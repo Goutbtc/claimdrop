@@ -22,6 +22,11 @@
     }
   }
   apply(stored() || system());
+  /* Cross-tab sync: another tab's explicit choice (or clearing it) applies here. */
+  window.addEventListener('storage', function (e) {
+    if (e.key !== null && e.key !== KEY) return;
+    apply(stored() || system());
+  });
   document.addEventListener('DOMContentLoaded', function () {
     apply(document.documentElement.getAttribute('data-theme') || 'dark');
     var btn = document.querySelector('[data-theme-toggle]');

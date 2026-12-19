@@ -106,8 +106,13 @@ machine only; hosting needs `HOST=0.0.0.0` plus `ADMIN_TOKEN`, and with a
 sponsor secret set the server refuses a public bind without one),
 `SPONSOR_SECRET` (testnet only),
 `ASSET_CODE` (default `CDROP`, issued by the sponsor; `XLM` for native),
-`ADMIN_TOKEN` (if set, sender endpoints require an `x-admin-token` header;
-unset = open local demo), `HORIZON_URL` (default testnet Horizon),
+`ADMIN_TOKEN` (if set, sender endpoints require an `x-admin-token` header.
+Unset on a localhost bind = open local demo. Unset on a non-local bind =
+list/detail/reclaim are disabled with 401 — they expose recipient
+names/contacts, so they are never open to the internet — and campaign
+creation is open only in capped auto-sponsor demo mode; the create response
+still shows the creator their own claim links once),
+`HORIZON_URL` (default testnet Horizon),
 `CLAIMDROP_DATA_DIR` (default `./data`).
 
 Other commands: `npm test` (unit/integration tests),
@@ -138,9 +143,12 @@ Railway setup:
    - `TRUST_PROXY=1` (Railway proxy — per-IP rate limits use
      `X-Forwarded-For`; only set behind a trusted proxy)
    - `ADMIN_TOKEN=<choose a long random value>` — optional but recommended:
-     if set, sender endpoints (create/list/reclaim) require the
-     `x-admin-token` header. If unset, anyone can create demo campaigns
-     within the caps below.
+     if set, sender endpoints (create/list/detail/reclaim) require the
+     `x-admin-token` header. If unset, anyone can still create demo
+     campaigns within the caps below and claim from their own links (shown
+     once in the create response), but list/detail/reclaim return 401 —
+     they would otherwise expose every sender's recipient names/contacts.
+     Set a token if you want the dashboard/reclaim on a hosted demo.
 4. Deploy, then check `GET /api/health` → `mode:"testnet"`,
    `autoSponsor:true`, and the sponsor address. Create a small campaign and
    claim it to verify end to end.
@@ -236,10 +244,13 @@ Mocked or absent in this demo:
   add e.g. phone OTP bound to claims.
 - **No message delivery.** Claim links are copied from the creation screen
   and sent manually; no SMS/WhatsApp/email integration.
-- **No sender login by default.** Anyone who can open the dashboard can
-  create campaigns and reclaim, unless `ADMIN_TOKEN` is set. One demo
-  sender/sponsor key lives in server env — or, in hosted auto-sponsor
-  mode, is auto-generated testnet-only and stored in the data volume.
+- **No sender login by default.** Locally, anyone who can open the
+  dashboard can create campaigns and reclaim, unless `ADMIN_TOKEN` is set.
+  On a non-local bind without a token, list/detail/reclaim are disabled
+  (401) so recipient PII is never public, and creation is open only within
+  the capped auto-sponsor demo. One demo sender/sponsor key lives in server
+  env — or, in hosted auto-sponsor mode, is auto-generated testnet-only and
+  stored in the data volume.
 - **Sponsorship is revocable by the sponsor** at protocol level; this demo
   never revokes, but a production service must commit to that or fund the
   recipient's reserve. Sponsorship is also a reserve liability on the
@@ -256,7 +267,10 @@ sponsor solvency monitoring and abuse limits.
 
 192-bit CSPRNG claim codes, SHA-256 at rest (timing-safe compare), fragment
 links, codes shown once, no auto-claim on page load, single-use claim with
-on-chain single-claim as backstop, rate-limited claim endpoints, contacts
+on-chain single-claim as backstop, rate-limited claim endpoints (the global
+sponsor-fee budget is consumed only by authenticated, chain-bound
+requests), recipient PII endpoints token-gated or disabled on non-local
+binds, localhost Host-header allowlist, contacts
 never written on-chain, secrets only via env or the auto-sponsor data-dir file (0600), testnet passphrase hardcoded
 so the app cannot run against mainnet.
 

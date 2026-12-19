@@ -1,6 +1,6 @@
 /* ClaimDrop UI — hash-routed SPA, zero dependencies.
    All wire-format knowledge lives in api.js; this file only renders. */
-import { api, state, onMockChange, setAdminToken } from './api.js';
+import { api, state, onMockChange, setAdminToken, safeClaimUrl, safeExplorerUrl } from './api.js';
 /* Claim links are returned ONCE at creation — kept in memory only, never stored. */
 const createdLinks = new Map(); // campaignId -> recipients with claimUrl
 
@@ -13,14 +13,25 @@ function enterView() {
 }
 new MutationObserver(() => enterView()).observe(app, { childList: true });
 const $ = (s, r = document) => r.querySelector(s);
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/* esc also strips C0/DEL control chars (invalid in HTML attrs and XML/SVG). */
+const esc = (v) => String(v ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+  .replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 let timers = [];
 const every = (ms, fn) => { const id = setInterval(fn, ms); timers.push(id); return id; };
 const clearTimers = () => { timers.forEach(clearInterval); timers = []; };
+/* Route race token: every navigation/retry bumps it; async views render only
+ * if their token is still current, so a slow earlier view can't overwrite a
+ * newer one. */
+let routeSeq = 0;
+const isCurrent = (token) => token === routeSeq;
+const safeDecode = (v) => { try { return decodeURIComponent(v); } catch { return null; } };
 
 /* ---------- formatting ---------- */
-const fmtAmt = (n) => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 7 });
+const fmtAmt = (n) => {
+  const v = Number(n);
+  return (Number.isFinite(v) ? v : 0).toLocaleString('en-US', { maximumFractionDigits: 7 });
+};
 const fmtDate = (iso) => {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -34,9 +45,12 @@ const fmtDateTime = (iso) => {
 const shortHash = (h) => (h && h.length > 18 ? `${h.slice(0, 10)}…${h.slice(-6)}` : h || '—');
 const shortAcct = (a) => (a && a.length > 14 ? `${a.slice(0, 6)}…${a.slice(-5)}` : a || '—');
 const explorerTx = (h) => `https://stellar.expert/explorer/testnet/tx/${encodeURIComponent(h)}`;
-const claimLink = (r) => r.claimUrl ? new URL(r.claimUrl, location.origin).href : '';
-const txLink = (hash, mode) => (hash && mode === 'testnet' ? explorerTx(hash) : null);
-const pill = (s) => `<span class="pill ${esc(s)}">${esc(s)}</span>`;
+/* Total + allowlisted: malformed/foreign/javascript: claim URLs become ''
+ * instead of throwing or rendering as a live link. */
+const claimLink = (r) => safeClaimUrl(r && r.claimUrl);
+const explorerLink = (u) => safeExplorerUrl(u);
+const txLink = (hash, mode) => (mode === 'testnet' && /^[0-9a-f]{64}$/i.test(hash || '') ? explorerTx(hash) : null);
+const pill = (s) => `<span class="pill ${esc(String(s ?? '').replace(/[^a-z0-9-]/gi, ''))}">${esc(s)}</span>`;
 
 function toast(msg, err = false) {
   const el = document.createElement('div');
@@ -47,14 +61,22 @@ function toast(msg, err = false) {
 }
 
 async function copyText(text, label = 'Copied') {
-  try { await navigator.clipboard.writeText(text); toast(`${label}.`); }
-  catch {
+  if (!text || !String(text).trim()) { toast('Nothing to copy.', true); return false; }
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('no clipboard API');
+    await navigator.clipboard.writeText(text);
+    toast(`${label}.`);
+    return true;
+  } catch {
     const ta = document.createElement('textarea');
     ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast(`${label}.`); }
-    catch { toast('Copy failed — copy it manually.', true); }
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    try { ta.setSelectionRange(0, ta.value.length); } catch { /* older engines */ }
+    let ok = false;
+    try { ok = document.execCommand('copy') === true; } catch { ok = false; }
     ta.remove();
+    toast(ok ? `${label}.` : 'Copy failed — copy it manually.', !ok);
+    return ok;
   }
 }
 
@@ -81,24 +103,38 @@ const skeleton = (rows = 4) => `
     ${Array.from({ length: rows }, () => `<div class="skel" style="height:18px;margin-bottom:11px"></div>`).join('')}
   </div>`;
 
-function errorBox(title, body, retryHash) {
+/* Retry is a BUTTON that re-invokes the view — an <a href="#/same-route">
+ * would not fire hashchange and would silently do nothing. */
+function errorBox(title, body, retryLabel) {
   return `<div class="panel state-box" role="alert">
     <h2>${esc(title)}</h2><p class="muted">${esc(body)}</p>
-    ${retryHash ? `<p style="margin-top:18px"><a class="btn" href="${esc(retryHash)}">Try again</a></p>` : ''}
+    ${retryLabel ? `<p style="margin-top:18px"><button type="button" class="btn" data-retry>${esc(retryLabel)}</button></p>` : ''}
   </div>`;
 }
-/* unreachable ≠ failed: say which one happened */
+function bindRetry(fn) {
+  const b = $('[data-retry]', app);
+  if (b) b.addEventListener('click', () => {
+    const token = ++routeSeq;
+    clearTimers();
+    fn(token);
+  });
+}
+/* unreachable ≠ failed ≠ unknown outcome: say which one happened */
 function describeError(e) {
-  if (e && e.kind === 'unreachable') return ['Server unreachable', 'Connection problem — nothing submitted. Check connection, retry.'];
+  if (e && e.kind === 'unknown') return ['Outcome unknown', e.message || 'Connection lost — it may or may not have gone through. Check before retrying.'];
+  if (e && e.kind === 'unreachable') return ['Server unreachable', 'Connection problem — check connection, then retry.'];
   if (e && e.status === 404) return ['Not found', e.message || 'Check you copied the whole link.'];
-  return ['Something went wrong', (e && e.message) || 'Nothing submitted — safe to retry.'];
+  return ['Something went wrong', (e && e.message) || 'Safe to retry.'];
 }
 
 /* ---------- header status + ticker ---------- */
+let statusSeq = 0;
 async function refreshStatus() {
+  const seq = ++statusSeq;
   const dot = $('[data-status-dot]'), label = $('[data-status-state]');
   try {
     const h = await api.health();
+    if (seq !== statusSeq) return null; // a newer refresh owns the header
     // Recipients opening a claim link should not fetch the sender's campaign
     // list (titles/totals in the ticker), and with ADMIN_TOKEN set that call
     // 401s — which used to mislabel a healthy server as UNREACHABLE.
@@ -106,6 +142,7 @@ async function refreshStatus() {
     if (!location.hash.includes('k=')) {
       try { campaigns = await api.campaigns(); } catch { campaigns = []; }
     }
+    if (seq !== statusSeq) return null;
     const totals = {
       claimed: campaigns.reduce((a, c) => a + c.claimedCount, 0),
       pending: campaigns.reduce((a, c) => a + c.pendingCount, 0),
@@ -121,7 +158,7 @@ async function refreshStatus() {
       banner.innerHTML = '<strong>Demo-simulated</strong> — no sponsor key; flows simulated, hashes aren’t on-chain txs.';
       banner.hidden = false;
     } else if (h.autoSponsor) {
-      const caps = h.caps ? ` Caps: ≤${h.caps.maxRecipients} people · ≤${h.caps.maxAmountPerRecipient} each · ≤${h.caps.maxTotal} total.` : '';
+      const caps = h.caps ? ` Caps: ≤${esc(fmtAmt(h.caps.maxRecipients))} people · ≤${esc(fmtAmt(h.caps.maxAmountPerRecipient))} each · ≤${esc(fmtAmt(h.caps.maxTotal))} total.` : '';
       banner.innerHTML = `<strong>Hosted testnet demo</strong> — real testnet txs; auto-generated Friendbot sponsor (valueless). Anyone can create a small campaign.${caps}`;
       banner.hidden = false;
     } else banner.hidden = true;
@@ -131,6 +168,7 @@ async function refreshStatus() {
     renderTicker(campaigns, totals);
     return { h, campaigns };
   } catch {
+    if (seq !== statusSeq) return null;
     dot.className = 'status-dot down';
     label.textContent = 'UNREACHABLE';
     return null;
@@ -172,27 +210,34 @@ const byKey = (sort) => (a, b) => {
   return c * sort.dir;
 };
 /* fine proportion bar from real counts — never decorative data */
+const clampPct = (part, total) => (total > 0 && Number.isFinite(part)
+  ? Math.min(100, Math.max(0, (part / total) * 100)) : 0);
 const miniBar = (part, total, color = 'var(--green)') => {
-  const pct = total ? Math.min(100, Math.round((part / total) * 100)) : 0;
+  const pct = Math.round(clampPct(part, total));
   return `<div aria-hidden="true" style="height:4px;border-radius:999px;background:rgba(125,147,171,.18);overflow:hidden;margin-top:8px"><i style="display:block;height:100%;width:${pct}%;border-radius:999px;background:${color};transition:width .6s ease"></i></div>`;
 };
 const progressBar = (c) => {
   const t = Math.max(1, c.recipientCount);
   return `<div class="progress" role="img" style="height:6px;border-radius:999px;overflow:hidden" aria-label="${c.claimedCount} claimed, ${c.pendingCount} pending, ${c.expiredCount} expired of ${c.recipientCount}">
-    <i class="p-claimed" style="width:${(c.claimedCount / t) * 100}%"></i>
-    <i class="p-pending" style="width:${(c.pendingCount / t) * 100}%"></i>
-    <i class="p-expired" style="width:${(c.expiredCount / t) * 100}%"></i></div>`;
+    <i class="p-claimed" style="width:${clampPct(c.claimedCount, t)}%"></i>
+    <i class="p-pending" style="width:${clampPct(c.pendingCount, t)}%"></i>
+    <i class="p-expired" style="width:${clampPct(c.expiredCount, t)}%"></i></div>`;
 };
 
 /* ================= DASHBOARD ================= */
-async function viewDashboard() {
+async function viewDashboard(token = routeSeq) {
   app.innerHTML = skeleton(6);
   let campaigns;
   try { campaigns = await api.campaigns(); }
   catch (e) {
-    if (e.status === 401 || e.status === 403) { viewAdminToken(() => viewDashboard()); return; }
-    const [t, b] = describeError(e); app.innerHTML = errorBox(t, b, '#/dashboard'); return;
+    if (!isCurrent(token)) return;
+    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewDashboard(t)); return; }
+    const [t, b] = describeError(e);
+    app.innerHTML = errorBox(t, b, 'Try again');
+    bindRetry((t2) => viewDashboard(t2));
+    return;
   }
+  if (!isCurrent(token)) return;
 
   const claimed = campaigns.reduce((a, c) => a + c.claimedCount, 0);
   const pending = campaigns.reduce((a, c) => a + c.pendingCount, 0);
@@ -275,68 +320,134 @@ Fatima S.,180,fatima@example.com
 Chidi E.,180,
 Blessing A.,120,`;
 
+/* Frontend CSV validation mirrors the server (src/csv.mjs) exactly, so the
+ * preview never promises what creation will reject: header required
+ * (name/contact/amount aliases), strict amount (digits, max 7 decimals, no
+ * commas/exponents/signs), per-row/total caps, name/contact caps, duplicate
+ * normalised contacts rejected. Line numbers are the ORIGINAL file lines,
+ * counting blank lines and newlines inside quoted fields. */
+const CSV_LIMITS = { maxRows: 500, maxName: 80, maxContact: 80, maxBytes: 1_000_000 };
+const amountToStroops = (raw) => {
+  if (!/^\d+(\.\d{1,7})?$/.test(raw)) return null;
+  const [whole, frac = ''] = raw.split('.');
+  return BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, '0'));
+};
+const stroopsToText = (v) => {
+  const whole = v / 10_000_000n;
+  const frac = (v % 10_000_000n).toString().padStart(7, '0').replace(/0+$/, '');
+  return frac ? `${whole}.${frac}` : `${whole}`;
+};
+
 function parseCSV(text) {
   const rows = [];
   let row = [], cell = '', quoted = false;
-  const src = text.replace(/\r\n?/g, '\n');
+  let line = 1, rowLine = 1;
+  const src = String(text ?? '').replace(/^\uFEFF/, '');
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     if (quoted) {
       if (ch === '"' && src[i + 1] === '"') { cell += '"'; i++; }
       else if (ch === '"') quoted = false;
-      else cell += ch;
-    } else if (ch === '"') quoted = true;
+      else { if (ch === '\n') line++; cell += ch; }
+    } else if (ch === '"' && cell === '') quoted = true;
     else if (ch === ',') { row.push(cell); cell = ''; }
-    else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
-    else cell += ch;
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      row.push(cell); cell = '';
+      rows.push({ cells: row, line: rowLine }); row = [];
+      line++; rowLine = line;
+    } else cell += ch;
   }
-  row.push(cell); rows.push(row);
-  return rows.filter((r) => r.some((c) => c.trim() !== ''));
+  if (quoted) return { rows: null, error: `Line ${rowLine}: unterminated quoted field.` };
+  if (cell !== '' || row.length) { row.push(cell); rows.push({ cells: row, line: rowLine }); }
+  return { rows: rows.filter((r) => r.cells.some((c) => c.trim() !== '')), error: null };
 }
+
+const CSV_ALIASES = {
+  name: ['name', 'recipient', 'full name', 'fullname'],
+  contact: ['contact', 'phone', 'phone number', 'email', 'mobile', 'whatsapp'],
+  amount: ['amount', 'value', 'pay', 'salary'],
+};
+const validContact = (contact) => {
+  if (contact.length < 3 || contact.length > CSV_LIMITS.maxContact) return false;
+  if (/[\u0000-\u001f]/.test(contact)) return false;
+  if (contact.includes('@')) return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact);
+  const digits = contact.replace(/\D/g, '');
+  return digits.length >= 7 || /^[a-z0-9._+]+$/i.test(contact);
+};
 
 function validateCSV(text) {
-  const raw = parseCSV(text);
-  const errors = [], recipients = [];
-  if (!raw.length) return { recipients, errors: ['Empty CSV. Add: name,amount'] };
-  let start = 0, cols = { name: 0, amount: 1, contact: 2 };
-  const head = raw[0].map((c) => c.trim().toLowerCase());
-  if (head.some((h) => ['name', 'amount', 'contact', 'email', 'recipient'].includes(h))) {
-    start = 1;
-    cols = {
-      name: Math.max(0, head.findIndex((h) => ['name', 'recipient'].includes(h))),
-      amount: head.indexOf('amount'),
-      contact: head.findIndex((h) => ['contact', 'email', 'phone'].includes(h)),
-    };
-    if (cols.amount < 0) errors.push('No "amount" column. Use: name,amount,contact');
+  const errors = [], warnings = [], recipients = [];
+  if (new Blob([text]).size > CSV_LIMITS.maxBytes) {
+    return { recipients, warnings, errors: ['CSV is over 1 MB — split the campaign.'] };
   }
-  const seen = new Map();
-  for (let i = start; i < raw.length; i++) {
-    const line = i + 1, r = raw[i];
-    const name = (r[cols.name] || '').trim();
-    const amountRaw = (r[cols.amount] || '').trim().replace(/,/g, '');
-    const amount = Number(amountRaw);
-    const contact = cols.contact >= 0 ? (r[cols.contact] || '').trim() : '';
-    if (!name) { errors.push(`Line ${line}: name missing.`); continue; }
-    if (!amountRaw || !Number.isFinite(amount)) { errors.push(`Line ${line} (${name}): "${amountRaw || '—'}" not a number.`); continue; }
-    if (amount <= 0) { errors.push(`Line ${line} (${name}): amount must be > 0.`); continue; }
-    if (seen.has(name.toLowerCase())) errors.push(`Line ${line}: "${name}" appears twice (line ${seen.get(name.toLowerCase())}) — separate links.`);
-    seen.set(name.toLowerCase(), line);
-    recipients.push({ name, amount, contact });
+  const { rows, error } = parseCSV(text);
+  if (error) return { recipients, warnings, errors: [error] };
+  if (!rows.length) return { recipients, warnings, errors: ['Empty CSV. Header + rows: name,amount,contact'] };
+  const head = rows[0].cells.map((c) => c.trim().toLowerCase());
+  const cols = {};
+  for (const [key, aliases] of Object.entries(CSV_ALIASES)) {
+    cols[key] = head.findIndex((h) => aliases.includes(h));
+    if (cols[key] < 0) {
+      errors.push(`Line ${rows[0].line}: missing "${key}" column — first row must be a header: name,amount,contact`);
+    }
   }
-  if (recipients.length > 500) errors.push(`${recipients.length} recipients — max 500. Split the campaign.`);
-  return { recipients, errors };
+  if (errors.length) return { recipients, warnings, errors };
+  const dataRows = rows.slice(1);
+  if (!dataRows.length) return { recipients, warnings, errors: [`Line ${rows[0].line}: header but no recipient rows.`] };
+  if (dataRows.length > CSV_LIMITS.maxRows) {
+    return { recipients, warnings, errors: [`${dataRows.length} recipients — max ${CSV_LIMITS.maxRows}. Split the campaign.`] };
+  }
+  const seenNames = new Map(), seenContacts = new Map();
+  let totalStroops = 0n;
+  for (const { cells, line } of dataRows) {
+    const name = (cells[cols.name] || '').trim();
+    const amountRaw = (cells[cols.amount] || '').trim();
+    const contact = (cells[cols.contact] || '').trim();
+    let ok = true;
+    if (!name) { errors.push(`Line ${line}: name missing.`); ok = false; }
+    else if (name.length > CSV_LIMITS.maxName || /[\u0000-\u001f]/.test(name)) {
+      errors.push(`Line ${line}: name over ${CSV_LIMITS.maxName} characters or has control characters.`); ok = false;
+    }
+    if (contact && !validContact(contact)) {
+      errors.push(`Line ${line} (${name || '—'}): contact "${contact.slice(0, 40)}" invalid or over ${CSV_LIMITS.maxContact} characters (phone or email).`); ok = false;
+    }
+    const stroops = amountToStroops(amountRaw);
+    if (stroops === null) {
+      errors.push(`Line ${line} (${name || '—'}): "${amountRaw || '—'}" is not a valid amount (digits only, max 7 decimals, e.g. 250 or 0.0000001).`); ok = false;
+    } else if (stroops <= 0n) { errors.push(`Line ${line} (${name}): amount must be > 0.`); ok = false; }
+    else if (stroops > 100_000n * 10_000_000n) {
+      errors.push(`Line ${line} (${name}): amount over per-person max 100,000.`); ok = false;
+    }
+    const normContact = contact.toLowerCase().replace(/[\s\-()]/g, '');
+    if (contact && seenContacts.has(normContact)) {
+      errors.push(`Line ${line}: duplicate contact (first on line ${seenContacts.get(normContact)}).`); ok = false;
+    } else if (contact) seenContacts.set(normContact, line);
+    if (name && seenNames.has(name.toLowerCase())) {
+      warnings.push(`Line ${line}: "${name}" appears twice (line ${seenNames.get(name.toLowerCase())}) — separate links.`);
+    }
+    if (name) seenNames.set(name.toLowerCase(), line);
+    if (ok) {
+      totalStroops += stroops;
+      recipients.push({ name, amount: Number(stroopsToText(stroops)), amountText: stroopsToText(stroops), contact, line });
+    }
+  }
+  if (!errors.length && totalStroops > 1_000_000n * 10_000_000n) {
+    errors.push('Campaign total over max 1,000,000 — split the campaign.');
+  }
+  return { recipients: errors.length ? [] : recipients, preview: recipients, totalText: stroopsToText(totalStroops), errors, warnings };
 }
 
-function viewCreate() {
+function viewCreate(saved = null, token = routeSeq) {
   app.innerHTML = `
     <p class="eyebrow">New campaign</p>
     <h1>CSV in. <span class="grad">Claim links out.</span></h1>
-    <p class="lede hide-mobile"><code>name,amount</code> per row (+ optional contact). No wallet or XLM needed.</p>
+    <p class="lede hide-mobile">Header <code>name,amount,contact</code>, one row per person (contact can be blank). No wallet or XLM needed.</p>
     <form id="create-form" novalidate>
       <section class="panel">
         <div class="form-grid">
           <label class="field"><span>Campaign name</span>
-            <input type="text" id="f-name" placeholder="Community grants — December" maxlength="80" required></label>
+            <input type="text" id="f-name" placeholder="Community grants — December" maxlength="80" required value=""></label>
           <label class="field"><span>Asset</span>
             <select id="f-asset"><option value="CDROP">CDROP (testnet)</option><option value="XLM">XLM (testnet)</option></select></label>
           <label class="field"><span>Links expire after</span>
@@ -349,7 +460,7 @@ function viewCreate() {
         <h2>Recipients</h2>
         <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload a CSV file">
           <p style="margin:0 0 4px"><b style="color:var(--text)">Drop .csv here</b> or click</p>
-          <p class="small" style="margin:0">name, amount, contact? · max 500</p>
+          <p class="small" style="margin:0">name, amount, contact · max 500 · max 1 MB</p>
           <input type="file" id="f-file" accept=".csv,text/csv,text/plain">
         </div>
         <p class="row spread" style="margin:16px 0 8px">
@@ -370,37 +481,39 @@ function viewCreate() {
 
   const csvEl = $('#f-csv'), feedback = $('#csv-feedback'), createBtn = $('#btn-create');
   api.health().then((h) => { /* default to the server's configured asset */
+    if (!isCurrent(token)) return;
     const sel = $('#f-asset');
+    if (!sel || !sel.isConnected) return;
     if (sel && h.asset && ![...sel.options].some((o) => o.value === h.asset)) {
       sel.insertAdjacentHTML('afterbegin', `<option value="${esc(h.asset)}">${esc(h.asset)} (server asset)</option>`);
     }
     if (sel && h.asset) { sel.value = h.asset; [...sel.options].forEach((o) => { o.disabled = o.value !== h.asset; }); } /* server supports one configured asset only */
   }).catch(() => {});
-  let parsed = { recipients: [], errors: [] };
+  let parsed = { recipients: [], preview: [], errors: [], warnings: [] };
 
   const refreshPreview = () => {
     const text = csvEl.value.trim();
-    if (!text) { feedback.innerHTML = ''; createBtn.disabled = true; parsed = { recipients: [], errors: [] }; return; }
+    if (!text) { feedback.innerHTML = ''; createBtn.disabled = true; parsed = { recipients: [], preview: [], errors: [], warnings: [] }; return; }
     parsed = validateCSV(text);
     const asset = $('#f-asset').value;
-    const total = parsed.recipients.reduce((a, r) => a + r.amount, 0);
-    const hardErrors = parsed.errors.filter((e) => !e.includes('appears twice'));
-    const warnings = parsed.errors.filter((e) => e.includes('appears twice'));
+    const shown = parsed.preview || parsed.recipients;
+    const hardErrors = parsed.errors;
+    const warnings = parsed.warnings || [];
     feedback.innerHTML = `
       ${hardErrors.length ? `<div class="error-list" role="alert"><b>Fix:</b><ul>${hardErrors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
       ${warnings.length ? `<div class="warn-note" style="margin-top:14px"><b>Check:</b><ul style="margin:6px 0 0;padding-left:18px">${warnings.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div>` : ''}
-      ${parsed.recipients.length ? `
+      ${shown.length ? `
         <div class="row spread" style="margin:16px 0 10px">
-          <b>${parsed.recipients.length} ${parsed.recipients.length === 1 ? 'person' : 'people'}</b>
-          <span class="mono num">Total <b>${fmtAmt(total)} ${esc(asset)}</b></span>
+          <b>${shown.length} ${shown.length === 1 ? 'person' : 'people'}</b>
+          <span class="mono num">Total <b>${esc(parsed.totalText || '0')} ${esc(asset)}</b></span>
         </div>
         <div class="table-wrap"><table aria-label="Recipient preview">
           <thead><tr><th>#</th><th>Name</th><th class="r">Amount</th><th>Contact</th></tr></thead>
-          <tbody>${parsed.recipients.slice(0, 50).map((r, i) => `<tr>
+          <tbody>${shown.slice(0, 50).map((r, i) => `<tr>
             <td class="dim num">${i + 1}</td><td><b>${esc(r.name)}</b></td>
-            <td class="r num">${fmtAmt(r.amount)} <span class="dim">${esc(asset)}</span></td>
+            <td class="r num">${esc(r.amountText)} <span class="dim">${esc(asset)}</span></td>
             <td class="muted">${esc(r.contact || '—')}</td></tr>`).join('')}
-          ${parsed.recipients.length > 50 ? `<tr><td colspan="4" class="dim">…+${parsed.recipients.length - 50} more</td></tr>` : ''}
+          ${shown.length > 50 ? `<tr><td colspan="4" class="dim">…+${shown.length - 50} more</td></tr>` : ''}
           </tbody></table></div>` : ''}`;
     createBtn.disabled = !(parsed.recipients.length && !hardErrors.length);
   };
@@ -411,31 +524,59 @@ function viewCreate() {
   const dz = $('#dropzone'), fileEl = $('#f-file');
   const loadFile = (file) => {
     if (!file) return;
-    file.text().then((t) => { csvEl.value = t; refreshPreview(); toast(`Loaded ${file.name}.`); })
-      .catch(() => toast('Couldn’t read file — paste rows.', true));
+    if (file.size > CSV_LIMITS.maxBytes) {
+      toast(`File is ${(file.size / 1e6).toFixed(1)} MB — max 1 MB / ${CSV_LIMITS.maxRows} rows. Split it.`, true);
+      return;
+    }
+    file.text().then((t) => {
+      if (new Blob([t]).size > CSV_LIMITS.maxBytes) { toast('File over 1 MB — split it.', true); return; }
+      csvEl.value = t; refreshPreview(); toast(`Loaded ${file.name}.`);
+    }).catch(() => toast('Couldn’t read file — paste rows.', true));
   };
   dz.addEventListener('click', () => fileEl.click());
   dz.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileEl.click(); } });
-  fileEl.addEventListener('change', () => loadFile(fileEl.files[0]));
+  fileEl.addEventListener('change', () => { loadFile(fileEl.files[0]); fileEl.value = ''; });
   ['dragover', 'dragenter'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
   dz.addEventListener('drop', (e) => loadFile(e.dataTransfer.files[0]));
 
+  if (saved) {
+    $('#f-name').value = saved.name || '';
+    if (saved.asset) $('#f-asset').value = saved.asset;
+    if (saved.expiry) $('#f-expiry').value = saved.expiry;
+    csvEl.value = saved.csv || '';
+    refreshPreview();
+  }
+
+  let creating = false;
   $('#create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (creating) return; // in-flight guard: Enter/double-submit can't re-fire
     const name = $('#f-name').value.trim();
     if (!name) { toast('Name the campaign first.', true); $('#f-name').focus(); return; }
+    if (!parsed.recipients.length || parsed.errors.length) { refreshPreview(); return; }
+    creating = true;
     createBtn.disabled = true;
     createBtn.textContent = 'Creating…';
+    const formState = { name, csv: csvEl.value, asset: $('#f-asset').value, expiry: $('#f-expiry').value };
     try {
       const { campaign, recipients } = await api.createCampaign({
-        title: name, csv: csvEl.value, assetCode: $('#f-asset').value,
-        expiryDays: Number($('#f-expiry').value), recipients: parsed.recipients,
+        title: name, csv: csvEl.value, assetCode: formState.asset,
+        expiryDays: Number(formState.expiry), recipients: parsed.recipients,
       });
       createdLinks.set(campaign.id, recipients);
-      viewCreated(campaign, recipients);
+      if (!isCurrent(token)) { toast('Campaign created — open it from the dashboard for its links.'); refreshStatus(); return; }
+      viewCreated(campaign, recipients, token);
     } catch (err) {
-      if (err.status === 401 || err.status === 403) { viewAdminToken(() => viewCreate()); return; }
+      creating = false;
+      if (!isCurrent(token)) return;
+      if (err.status === 401 || err.status === 403) {
+        /* Preserve the whole form across the admin gate (re-read live fields
+         * in case they were edited while the request was in flight). */
+        const live = { name: $('#f-name').value, csv: csvEl.value, asset: $('#f-asset').value, expiry: $('#f-expiry').value };
+        viewAdminToken((t) => viewCreate(live, t));
+        return;
+      }
       const [t, b] = describeError(err);
       const rows = err.rowErrors && err.rowErrors.length
         ? ' ' + err.rowErrors.map((r) => `Line ${r.line}: ${r.message}`).join(' ') : '';
@@ -447,7 +588,8 @@ function viewCreate() {
 }
 
 /* ---- one-time claim links (returned once by the API, never again) ---- */
-function viewCreated(c, recipients) {
+function viewCreated(c, recipients, token = routeSeq) {
+  if (!isCurrent(token)) return;
   setActiveNav('create');
   const withLinks = recipients.filter((r) => r.claimUrl);
   app.innerHTML = `
@@ -460,7 +602,7 @@ function viewCreated(c, recipients) {
     <section class="panel">
       <div class="row spread" style="margin-bottom:12px">
         <h2 style="margin:0">Claim links</h2>
-        <button type="button" class="btn small primary" id="btn-copy-links">Copy all links</button>
+        <button type="button" class="btn small primary" id="btn-copy-links"${withLinks.length ? '' : ' disabled'}>Copy all links</button>
       </div>
       <div class="table-wrap"><table aria-label="Claim links">
         <thead><tr><th>Name</th><th class="r">Amount</th><th>Claim link</th><th class="r">Action</th></tr></thead>
@@ -468,7 +610,7 @@ function viewCreated(c, recipients) {
           <td><b>${esc(r.name)}</b>${r.contact ? `<div class="dim small">${esc(r.contact)}</div>` : ''}</td>
           <td class="r num">${fmtAmt(r.amount)} <span class="dim">${esc(c.asset)}</span></td>
           <td><span class="hash">${esc(claimLink(r) || '—')}</span></td>
-          <td class="r"><button type="button" class="btn small" data-copy="${esc(claimLink(r))}">Copy</button></td>
+          <td class="r"><button type="button" class="btn small" data-copy="${esc(claimLink(r))}"${claimLink(r) ? '' : ' disabled'}>Copy</button></td>
         </tr>`).join('')}</tbody></table></div>
       <div class="row" style="margin-top:18px;justify-content:flex-end">
         <a class="btn" href="#/dashboard">Dashboard</a>
@@ -483,6 +625,7 @@ function viewCreated(c, recipients) {
 
 /* ---- admin token gate (only when server sets ADMIN_TOKEN) ---- */
 function viewAdminToken(retry) {
+  const token = routeSeq;
   app.innerHTML = `<div class="claim-wrap"><form class="panel state-box" id="token-form" style="text-align:left">
     <h2>Admin token</h2>
     <p class="muted lede">Sender pages are protected. Token stays in this tab only.</p>
@@ -491,19 +634,37 @@ function viewAdminToken(retry) {
     <button class="btn primary big" type="submit">Unlock</button>
   </form></div>`;
   $('#f-token').focus();
+  let unlocking = false;
   $('#token-form').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (unlocking || !isCurrent(token)) return;
+    unlocking = true;
     setAdminToken($('#f-token').value.trim());
-    retry();
+    retry(++routeSeq);
   });
 }
 
 /* ================= SHARE CARDS (SVG, dated, watermarked) ================= */
+/* Strip XML-1.0-invalid chars (incl. lone surrogates) and truncate to the
+ * card's fixed geometry so long names can't overflow or break PNG export. */
+const cleanCardText = (v, max) => {
+  let t = String(v ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u0084\u0086-\u009f\ufffe\uffff]/g, '')
+    .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
+    .replace(/\s+/g, ' ').trim();
+  if (t.length > max) t = `${t.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  return t;
+};
 function shareCardSVG({ kicker, title, big, bigSub, rows }) {
+  kicker = cleanCardText(kicker, 44);
+  title = cleanCardText(title, 110);
+  big = cleanCardText(big, 32);
+  bigSub = cleanCardText(bigSub, 68);
+  rows = (rows || []).slice(0, 3).map(([k, v]) => [cleanCardText(k, 22), cleanCardText(v, 42)]);
   const light = document.documentElement.getAttribute('data-theme') === 'light';
   const C = light
     ? { bg: '#eef4fa', ink: '#0b1c2c', sub: '#3d556e', dim: '#4d657c', accent: '#0369a1', amber: '#92400e', line: '#0369a1' }
-    : { bg: '#060a12', ink: '#e6f0fa', sub: '#93a7bd', dim: '#64798f', accent: '#38bdf8', amber: '#fbbf24', line: '#7dd3fc' };
+    : { bg: '#060a12', ink: '#e6f0fa', sub: '#93a7bd', dim: '#7a90a8', accent: '#38bdf8', amber: '#fbbf24', line: '#7dd3fc' };
   const date = new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
   const rowSvg = rows.map(([k, v], i) => `
     <text x="72" y="${452 + i * 44}" font-family="ui-monospace,Consolas,monospace" font-size="19" letter-spacing="3" fill="${C.dim}">${esc(k.toUpperCase())}</text>
@@ -615,14 +776,19 @@ function downloadPNG(svg, filename) {
 }
 
 /* ================= CAMPAIGN DETAIL ================= */
-async function viewCampaign(id) {
+async function viewCampaign(id, token = routeSeq) {
   app.innerHTML = skeleton(7);
   let c;
   try { c = await api.campaign(id); }
   catch (e) {
-    if (e.status === 401 || e.status === 403) { viewAdminToken(() => viewCampaign(id)); return; }
-    const [t, b] = describeError(e); app.innerHTML = errorBox(t, b, '#/dashboard'); return;
+    if (!isCurrent(token)) return;
+    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewCampaign(id, t)); return; }
+    const [t, b] = describeError(e);
+    app.innerHTML = errorBox(t, b, 'Try again');
+    bindRetry((t2) => viewCampaign(id, t2));
+    return;
   }
+  if (!isCurrent(token)) return;
   const recipients = c.recipients || [];
   const fresh = createdLinks.get(c.id) || [];
   const linkFor = (r) => { const f = fresh.find((x) => x.id === r.id); return f ? claimLink(f) : ''; };
@@ -638,7 +804,7 @@ async function viewCampaign(id) {
         <td>${pill(r.status)}${r.claimedAt ? `<div class="dim small">${fmtDateTime(r.claimedAt)}</div>` : ''}</td>
         <td>${r.account ? `<span class="hash" title="${esc(r.account)}">${esc(shortAcct(r.account))}</span>` : '<span class="dim">—</span>'}</td>
         <td>${r.txHash ? (txLink(r.txHash, c.mode)
-            ? `<a class="hash" href="${txLink(r.txHash, c.mode)}" target="_blank" rel="noopener" title="${esc(r.txHash)}">${esc(shortHash(r.txHash))} ↗</a>`
+            ? `<a class="hash" href="${esc(txLink(r.txHash, c.mode))}" target="_blank" rel="noopener" title="${esc(r.txHash)}">${esc(shortHash(r.txHash))} ↗</a>`
             : `<span class="hash" title="${esc(r.txHash)}">${esc(shortHash(r.txHash))} <span class="dim">(simulated)</span></span>`)
           : '<span class="dim">—</span>'}</td>
         <td class="r">${r.status === 'pending' && linkFor(r)
@@ -708,13 +874,22 @@ async function viewCampaign(id) {
         .map((r) => `${r.name}: ${claimLink(r)}`).join('\n'),
       'Pending links copied'));
     const reclaimBtn = $('#btn-reclaim');
+    let reclaiming = false;
     if (reclaimBtn) reclaimBtn.addEventListener('click', async () => {
+      if (reclaiming) return;
+      reclaiming = true;
       reclaimBtn.disabled = true; reclaimBtn.textContent = 'Reclaiming…';
       try {
         const out = await api.reclaim(c.id);
-        toast(`Reclaimed ${out.reclaimed.length} expired ${out.reclaimed.length === 1 ? 'balance' : 'balances'}.`);
-        viewCampaign(c.id);
-      } catch (e) { const [t, b] = describeError(e); toast(`${t}. ${b}`, true); reclaimBtn.disabled = false; reclaimBtn.textContent = 'Reclaim expired'; }
+        const n = Array.isArray(out.reclaimed) ? out.reclaimed.length : 0;
+        toast(`Reclaimed ${n} expired ${n === 1 ? 'balance' : 'balances'}.`);
+        if (isCurrent(token)) viewCampaign(c.id, ++routeSeq);
+      } catch (e) {
+        reclaiming = false;
+        if (!isCurrent(token)) return;
+        const [t, b] = describeError(e); toast(`${t}. ${b}`, true);
+        reclaimBtn.disabled = false; reclaimBtn.textContent = 'Reclaim expired';
+      }
     });
     $('#btn-campaign-card').addEventListener('click', () => openCardModal({
       kicker: 'Campaign', title: `${c.name} — ClaimDrop`,
@@ -767,14 +942,52 @@ function stepsHTML(activeIdx, doneKeys = new Set(), failedKey = null) {
 
 function countdownText(expiresAt) {
   if (!expiresAt) return 'no expiry set';
-  const ms = new Date(expiresAt) - Date.now();
+  const ms = new Date(expiresAt).getTime() - Date.now();
+  if (!Number.isFinite(ms)) return 'expiry unknown';
   if (ms <= 0) return 'expired';
   const d = Math.floor(ms / 864e5), h = Math.floor((ms % 864e5) / 36e5),
     m = Math.floor((ms % 36e5) / 6e4), s = Math.floor((ms % 6e4) / 1e3);
   return d > 0 ? `${d}d ${h}h ${m}m left` : `${h}h ${m}m ${String(s).padStart(2, '0')}s left`;
 }
+const expiryMs = (expiresAt) => {
+  if (!expiresAt) return null;
+  const t = new Date(expiresAt).getTime();
+  return Number.isFinite(t) ? t : null;
+};
 
-async function viewClaim(ref) {
+/* Parse whatever a recipient pastes: full claim URL (fragment or query),
+ * bare "c=…&r=…&k=…" / "?c=…", "#/claim/<code>", or a bare code.
+ * Returns {ref} or {error} — garbage shows an error, never the dashboard. */
+function parseClaimPaste(raw) {
+  const v = String(raw ?? '').trim();
+  if (!v) return { error: 'Paste your claim link or code first.' };
+  if (/\s/.test(v)) return { error: 'That has spaces in it — paste the whole link exactly as sent.' };
+  let frag = '';
+  if (v.includes('#')) frag = v.slice(v.indexOf('#') + 1);
+  else if (v.includes('?')) frag = v.slice(v.indexOf('?') + 1);
+  else if (v.includes('=')) frag = v;
+  if (frag) {
+    const f = frag.replace(/^\//, '');
+    if (f.startsWith('claim/')) {
+      const code = safeDecode(f.slice('claim/'.length).split(/[/?&#]/)[0]);
+      return code ? { ref: { code } } : { error: 'That link looks damaged — open the original, exactly as sent.' };
+    }
+    const q = new URLSearchParams(f);
+    const code = q.get('k') || '';
+    if (code) return { ref: { campaignId: q.get('c') || '', recipientId: q.get('r') || '', code } };
+    return { error: 'No claim code in that link (missing k=…). Paste the whole link, exactly as sent.' };
+  }
+  const pathCode = v.match(/\/claim\/([^/?#]+)$/);
+  if (pathCode) {
+    const code = safeDecode(pathCode[1]);
+    return code ? { ref: { code } } : { error: 'That link looks damaged — open the original, exactly as sent.' };
+  }
+  if (/^[A-Za-z0-9][A-Za-z0-9._~-]{2,255}$/.test(v)) return { ref: { code: v } };
+  return { error: 'That doesn’t look like a claim link or code. Paste the whole link, exactly as sent.' };
+}
+
+let countdownTimer = null;
+async function viewClaim(ref, token = routeSeq) {
   if (!ref || !ref.code) {
     app.innerHTML = `
       <div class="claim-wrap">
@@ -784,15 +997,24 @@ async function viewClaim(ref) {
         <form class="panel" id="code-form">
           <label class="field"><span>Paste claim link</span>
             <input type="text" id="f-code" placeholder="…/claim.html#c=…&amp;r=…&amp;k=…" autocomplete="off" spellcheck="false"></label>
+          <div id="code-error" aria-live="polite"></div>
           <button class="btn primary big" type="submit">Check payment</button>
           ${state.mock ? '<p class="small muted" style="text-align:center;margin:14px 0 0">Demo: <a href="#/claim/demo-claim">pending</a> · <a href="#/claim/demo-claimed">claimed</a> · <a href="#/claim/demo-expired">expired</a></p>' : ''}
         </form>
       </div>`;
     $('#code-form').addEventListener('submit', (e) => {
       e.preventDefault();
-      const v = $('#f-code').value.trim();
-      const frag = v.includes('#') ? v.slice(v.indexOf('#') + 1) : v;
-      if (frag) location.hash = frag.startsWith('/') ? `#${frag}` : `#${frag}`;
+      const { ref: parsedRef, error } = parseClaimPaste($('#f-code').value);
+      if (error) {
+        $('#code-error').innerHTML = `<div class="error-list" role="alert">${esc(error)}</div>`;
+        $('#f-code').focus();
+        return;
+      }
+      const target = parsedRef.campaignId || parsedRef.recipientId
+        ? `#c=${encodeURIComponent(parsedRef.campaignId)}&r=${encodeURIComponent(parsedRef.recipientId)}&k=${encodeURIComponent(parsedRef.code)}`
+        : `#/claim/${encodeURIComponent(parsedRef.code)}`;
+      if (location.hash === target) viewClaim(parsedRef, ++routeSeq); // same hash: re-invoke directly
+      else location.hash = target;
     });
     return;
   }
@@ -802,17 +1024,26 @@ async function viewClaim(ref) {
   let p;
   try { p = await api.claimPreview(ref); }
   catch (e) {
+    if (!isCurrent(token)) return;
     const [t, b] = e.status === 410 ? ['Link expired', 'Balance returned to sender. Ask for a fresh link.']
       : e.status === 409 ? ['Already claimed', 'Not you? Tell the sender now — link = money.']
       : e.status === 403 ? ['Code doesn’t match', 'Link may be cut off. Open the original, exactly as sent.']
       : describeError(e);
-    app.innerHTML = `<div class="claim-wrap">${errorBox(t, b, '#/claim')}</div>`;
+    const retryable = e.kind === 'unreachable' || e.kind === 'unknown' || e.status >= 500;
+    app.innerHTML = `<div class="claim-wrap">${errorBox(t, b, retryable ? 'Try again' : 'Paste a different link')}</div>`;
+    bindRetry((t2) => {
+      if (retryable) viewClaim(ref, t2);
+      else if (location.hash !== '#/claim') location.hash = '#/claim';
+      else viewClaim(null, t2);
+    });
     return;
   }
+  if (!isCurrent(token)) return;
 
   const renderClaim = (preview, phase = 'ready', result = null, errorMsg = '') => {
     const d = result || preview;
-    const expiredByTime = preview.expiresAt && new Date(preview.expiresAt) < Date.now() && preview.status === 'pending';
+    const expMs = expiryMs(preview.expiresAt);
+    const expiredByTime = expMs !== null && expMs <= Date.now() && preview.status === 'pending';
     const status = phase === 'done' ? 'claimed' : expiredByTime ? 'expired' : preview.status;
     const simulated = d.simulated || preview.simulated;
 
@@ -824,7 +1055,7 @@ async function viewClaim(ref) {
         <div class="claim-meta">
           <div><div class="k">Account</div><div class="v hash" title="${esc(d.account)}">${esc(shortAcct(d.account))}</div></div>
           <div><div class="k">Tx</div><div class="v">${d.txHash
-            ? (d.explorer ? `<a class="hash" href="${esc(d.explorer)}" target="_blank" rel="noopener">${esc(shortHash(d.txHash))} ↗</a>`
+            ? (explorerLink(d.explorer) ? `<a class="hash" href="${esc(explorerLink(d.explorer))}" target="_blank" rel="noopener">${esc(shortHash(d.txHash))} ↗</a>`
               : `<span class="hash" title="${esc(d.txHash)}">${esc(shortHash(d.txHash))} <span class="dim">(simulated)</span></span>`)
             : '—'}</div></div>
         </div>
@@ -848,7 +1079,7 @@ async function viewClaim(ref) {
           <label class="field"><span>Destination (G…)</span>
             <input type="text" id="f-dest" placeholder="G…" autocomplete="off" spellcheck="false"></label>
           <label class="field"><span>Amount (${esc(preview.asset)})</span>
-            <input type="number" id="f-pay-amount" min="0" step="any" value="${esc(preview.amount)}"></label>
+            <input type="text" inputmode="decimal" id="f-pay-amount" value="${esc(preview.amount)}"></label>
           <button class="btn big" type="submit" id="btn-pay">Send (fee-bump)</button>
           <div id="pay-result" aria-live="polite"></div>
         </form>` : ''}
@@ -890,7 +1121,17 @@ async function viewClaim(ref) {
       </div>`;
 
     const cd = $('[data-countdown]');
-    if (cd && status === 'pending') every(1000, () => { cd.textContent = countdownText(preview.expiresAt); });
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    if (cd && status === 'pending' && expMs !== null) {
+      countdownTimer = every(1000, () => {
+        if (!isCurrent(token) || !cd.isConnected) { clearInterval(countdownTimer); countdownTimer = null; return; }
+        cd.textContent = countdownText(preview.expiresAt);
+        if (expMs <= Date.now() && phase === 'ready') {
+          clearInterval(countdownTimer); countdownTimer = null;
+          renderClaim(preview, 'ready', null, 'This link has expired — the balance returns to the sender.');
+        }
+      });
+    }
 
     const claimBtn = $('#btn-claim');
     if (claimBtn) claimBtn.addEventListener('click', () => doClaim());
@@ -910,29 +1151,48 @@ async function viewClaim(ref) {
     if (secretBtn) secretBtn.addEventListener('click', () => copyText(result.recipientSecret, 'Secret copied — store safely'));
 
     const payForm = $('#pay-form');
+    let paying = false;
     if (payForm) payForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const dest = $('#f-dest').value.trim(), amtRaw = $('#f-pay-amount').value.trim(), amt = Number(amtRaw);
+      if (paying) return; // in-flight guard
+      const destEl = $('#f-dest'), amtEl = $('#f-pay-amount');
+      const dest = destEl.value.trim(), amtRaw = amtEl.value.trim();
       const out = $('#pay-result'), btn = $('#btn-pay');
       if (!/^G[A-Z2-7]{55}$/.test(dest)) { out.innerHTML = '<div class="error-list" role="alert">Not a Stellar account (G…, 56 chars).</div>'; return; }
-      if (!(amt > 0)) { out.innerHTML = '<div class="error-list" role="alert">Amount must be &gt; 0.</div>'; return; }
+      const stroops = amountToStroops(amtRaw);
+      if (stroops === null || stroops <= 0n) {
+        out.innerHTML = '<div class="error-list" role="alert">Amount must be &gt; 0, digits only, max 7 decimals.</div>'; return;
+      }
+      paying = true;
       btn.disabled = true; btn.textContent = 'Sending…';
       try {
         const r = await api.pay({ ...ref, destination: dest, amount: amtRaw }); /* string: 0.0000001 must not become 1e-7 */
-        out.innerHTML = `<div class="ok-note" style="margin-top:14px"><b>Sent ${fmtAmt(amt)} ${esc(preview.asset)}.</b>
+        if (!isCurrent(token) || !out.isConnected) return;
+        out.innerHTML = `<div class="ok-note" style="margin-top:14px"><b>Sent ${esc(stroopsToText(stroops))} ${esc(preview.asset)}.</b>
           Fee-bump covered fee; XLM still 0.
-          ${r.explorer ? `<br><a class="hash" href="${esc(r.explorer)}" target="_blank" rel="noopener">tx ${esc(shortHash(r.txHash))} ↗</a>`
+          ${explorerLink(r.explorer) ? `<br><a class="hash" href="${esc(explorerLink(r.explorer))}" target="_blank" rel="noopener">tx ${esc(shortHash(r.txHash))} ↗</a>`
             : `<br><span class="hash">tx ${esc(shortHash(r.txHash))} (simulated)</span>`}</div>`;
-        btn.disabled = false; btn.textContent = 'Send (fee-bump)';
+        destEl.value = ''; amtEl.value = ''; /* clear so a stray re-submit can't re-send */
       } catch (err) {
+        if (!isCurrent(token) || !out.isConnected) return;
         const [t, b] = describeError(err);
         out.innerHTML = `<div class="error-list" role="alert"><b>${esc(t)}.</b> ${esc(b)}</div>`;
-        btn.disabled = false; btn.textContent = 'Send (fee-bump)';
+      } finally {
+        paying = false;
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = 'Send (fee-bump)'; }
       }
     });
   };
 
+  let claiming = false;
   async function doClaim() {
+    if (claiming) return; // in-flight guard
+    const exp = expiryMs(p.expiresAt);
+    if (exp !== null && exp <= Date.now() && p.status === 'pending') {
+      renderClaim(p, 'ready', null, 'This link has expired — the balance returns to the sender.');
+      return;
+    }
+    claiming = true;
     renderClaim(p, 'claiming');
     /* Animate steps while the server submits the one sponsored transaction;
        final state comes from its reply — a failed request resets the steps. */
@@ -948,11 +1208,15 @@ async function viewClaim(ref) {
     try {
       const result = await api.claimExecute(ref);
       clearInterval(stepTimer);
+      claiming = false;
+      if (!isCurrent(token)) { toast('Claim completed.'); refreshStatus(); return; }
       renderClaim(p, 'done', result);
       refreshStatus();
       toast(result.simulated ? 'Claimed (simulated).' : 'Claimed — 0 XLM spent.');
     } catch (e) {
       clearInterval(stepTimer);
+      claiming = false;
+      if (!isCurrent(token)) return;
       const [t, b] = e.status === 502
         ? ['Chain rejected claim', `${e.message} Still pending — safe to retry.`]
         : describeError(e);
@@ -965,17 +1229,24 @@ async function viewClaim(ref) {
 
 
 /* ================= PROOF & METHODOLOGY ================= */
-async function viewProof() {
+async function viewProof(token = routeSeq) {
   app.innerHTML = skeleton(6);
   let proof;
   try { proof = await api.proof(); }
-  catch (e) { const [t, b] = describeError(e); app.innerHTML = errorBox(t, b, '#/proof'); return; }
+  catch (e) {
+    if (!isCurrent(token)) return;
+    const [t, b] = describeError(e);
+    app.innerHTML = errorBox(t, b, 'Try again');
+    bindRetry((t2) => viewProof(t2));
+    return;
+  }
+  if (!isCurrent(token)) return;
 
   const txRows = proof.txs.map((t) => `
     <tr>
       <td><b>${esc(t.label).replaceAll('_', '_<wbr>')}</b></td>
-      <td>${t.hash ? (t.explorer
-        ? `<a class="hash" href="${esc(t.explorer)}" target="_blank" rel="noopener" title="${esc(t.hash)}">${esc(shortHash(t.hash))} ↗</a>`
+      <td>${t.hash ? (explorerLink(t.explorer)
+        ? `<a class="hash" href="${esc(explorerLink(t.explorer))}" target="_blank" rel="noopener" title="${esc(t.hash)}">${esc(shortHash(t.hash))} ↗</a>`
         : `<span class="hash" title="${esc(t.hash)}">${esc(shortHash(t.hash))} <span class="dim">(simulated)</span></span>`)
         : '<span class="dim">—</span>'}</td>
       <td class="num">${t.ledger ? `ledger ${esc(t.ledger)}` : '—'}</td>
@@ -1051,25 +1322,44 @@ function setActiveNav(route) {
     a.classList.toggle('active', a.dataset.route === route));
 }
 async function route() {
+  const token = ++routeSeq;
   clearTimers();
+  countdownTimer = null;
   if (closeModal) closeModal(); else $('#modal-root').innerHTML = '';
   const rawHash = location.hash.replace(/^#/, '');
   window.scrollTo(0, 0);
   /* Bearer claim link: /claim.html#c=<campaignId>&r=<recipientId>&k=<code>
-     (fragment only — the code is never sent to a server or logged). */
-  if (rawHash.includes('k=')) {
-    const q = new URLSearchParams(rawHash.replace(/^\/?/, ''));
-    setActiveNav('claim');
-    await viewClaim({ campaignId: q.get('c') || '', recipientId: q.get('r') || '', code: q.get('k') || '' });
+     (fragment only — the code is never sent to a server or logged). Also
+     accepts the query-style fragment "#?c=…&k=…" / "#/claim?k=…". */
+  const frag = rawHash.replace(/^\//, '');
+  const qStart = frag.indexOf('?');
+  const paramString = frag.startsWith('claim?') ? frag.slice('claim?'.length)
+    : qStart === 0 ? frag.slice(1)
+    : /^[a-z]=/.test(frag) ? frag
+    : null;
+  if (paramString !== null) {
+    const q = new URLSearchParams(paramString);
+    if (q.get('k')) {
+      setActiveNav('claim');
+      await viewClaim({ campaignId: q.get('c') || '', recipientId: q.get('r') || '', code: q.get('k') }, token);
+      return;
+    }
+  }
+  const [head, ...rest] = frag.split('/');
+  const param = rest.length ? rest.join('/') : undefined;
+  const decoded = param !== undefined ? safeDecode(param) : undefined;
+  if (param !== undefined && decoded === null) {
+    /* Malformed %-encoding: show an error, never crash to a blank page. */
+    setActiveNav('dashboard');
+    app.innerHTML = errorBox('Damaged link', 'That link is malformed. Open the original, exactly as sent.', 'Go to dashboard');
+    bindRetry((t) => { if (location.hash !== '#/dashboard') location.hash = '#/dashboard'; else viewDashboard(t); });
     return;
   }
-  const hash = rawHash.replace(/^\//, '');
-  const [head, param] = hash.split('/');
-  if (head === 'create') { setActiveNav('create'); viewCreate(); }
-  else if (head === 'campaign' && param) { setActiveNav('dashboard'); await viewCampaign(decodeURIComponent(param)); }
-  else if (head === 'claim') { setActiveNav('claim'); await viewClaim(param ? { code: decodeURIComponent(param) } : null); }
-  else if (head === 'proof') { setActiveNav('proof'); await viewProof(); }
-  else { setActiveNav('dashboard'); await viewDashboard(); }
+  if (head === 'create') { setActiveNav('create'); viewCreate(null, token); }
+  else if (head === 'campaign' && decoded) { setActiveNav('dashboard'); await viewCampaign(decoded, token); }
+  else if (head === 'claim') { setActiveNav('claim'); await viewClaim(decoded ? { code: decoded } : null, token); }
+  else if (head === 'proof') { setActiveNav('proof'); await viewProof(token); }
+  else { setActiveNav('dashboard'); await viewDashboard(token); }
 }
 window.addEventListener('hashchange', route);
 refreshStatus();

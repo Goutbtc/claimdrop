@@ -23,7 +23,16 @@ test("rate limiter allows up to limit, then blocks with retry-after, then recove
 test("store persists campaigns atomically and reloads them", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claimdrop-store-"));
   const store = new Store(dir);
-  store.addCampaign({ id: "cmp_1", title: "T", createdAt: "2026-12-18T00:00:00Z", recipients: [{ id: "rcp_1", codeHash: "abc" }] });
+  store.addCampaign({
+    id: "cmp_1", title: "T", mode: "demo-simulated", asset: { code: "CDROP", issuer: null },
+    createdAt: "2026-12-18T00:00:00Z", expiresAt: "2027-01-18T00:00:00Z",
+    recipients: [{
+      id: "rcp_1", name: "Ada", contact: "ada@example.com", amount: "25", stroops: "250000000",
+      account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", balanceId: "ab".repeat(32),
+      createTx: null, codeHash: "cd".repeat(32), status: "pending",
+      claimTx: null, claimedAt: null, reclaimTx: null, reclaimedAt: null, payments: [],
+    }],
+  });
   const reloaded = new Store(dir);
   assert.equal(reloaded.getCampaign("cmp_1").title, "T");
   assert.equal(reloaded.getCampaign("nope"), null);

@@ -29,6 +29,11 @@ export const AUTO_CAPS = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Below this native balance an existing auto sponsor is topped up via
+// Friendbot on boot: an account can exist yet be drained (sponsored reserves
+// + fees), and existence alone used to count as "funded".
+export const AUTO_SPONSOR_MIN_BALANCE_XLM = 50;
+
 // Create-only write: link() fails if the file already exists, so two
 // instances racing on first boot cannot overwrite each other's sponsor —
 // the loser re-reads the winner's file. Returns false if file already existed.
@@ -70,6 +75,8 @@ export async function resolveAutoSponsor({
   horizonUrl,
   friendbotFn = friendbot,
   accountExistsFn = null,
+  accountBalanceFn = null, // async (pub) -> native XLM balance number | null (unknown)
+  minBalanceXlm = AUTO_SPONSOR_MIN_BALANCE_XLM,
   log = console.log,
   warn = console.error,
   retryDelayMs = 2000,
@@ -110,28 +117,54 @@ export async function resolveAutoSponsor({
     log(`[claimdrop] auto-sponsor reused from data dir: ${record.publicKey}`);
   }
 
-  const exists = accountExistsFn ?? (async (pub) => {
+  // Default account lookup loads the account once and answers both
+  // existence and native balance from it.
+  let loadedAccount; // undefined = not loaded, null = 404
+  const loadAccount = async (pub) => {
+    if (loadedAccount !== undefined) return loadedAccount;
     try {
-      await horizonServer(horizonUrl).loadAccount(pub);
-      return true;
+      loadedAccount = await horizonServer(horizonUrl).loadAccount(pub);
     } catch (e) {
-      if (e?.response?.status === 404) return false;
-      throw e;
+      if (e?.response?.status === 404) loadedAccount = null;
+      else throw e;
     }
+    return loadedAccount;
+  };
+  const exists = accountExistsFn ?? (async (pub) => (await loadAccount(pub)) !== null);
+  // If existence was injected (tests) but balance was not, balance is
+  // unknown — never fall through to a live Horizon call behind the caller's back.
+  const balanceOf = accountBalanceFn ?? (accountExistsFn ? async () => null : async (pub) => {
+    const account = await loadAccount(pub);
+    const native = account?.balances?.find((b) => b.asset_type === "native");
+    const balance = native ? Number(native.balance) : null;
+    return Number.isFinite(balance) ? balance : null;
   });
 
   let funded = false;
+  let refilled = false;
   try {
-    if (await exists(record.publicKey)) {
-      funded = true;
-    } else {
-      // Fresh account (or testnet reset wiped it): Friendbot-fund with retries.
+    let needsFunding = !(await exists(record.publicKey));
+    if (!needsFunding) {
+      // Exists but possibly drained: check the native balance and refill
+      // before it starts failing campaign creation mid-demo.
+      let balance = null;
+      try { balance = await balanceOf(record.publicKey); } catch { /* unknown: don't block boot */ }
+      if (balance !== null && balance < minBalanceXlm) {
+        log(`[claimdrop] auto-sponsor balance low (${balance} XLM < ${minBalanceXlm}); requesting Friendbot refill`);
+        needsFunding = true;
+        refilled = true;
+      } else {
+        funded = true;
+      }
+    }
+    if (needsFunding) {
+      // Fresh account, testnet reset, or drained: Friendbot-fund with retries.
       let lastErr;
       for (let attempt = 1; attempt <= 3 && !funded; attempt++) {
         try {
           await friendbotFn(record.publicKey);
           funded = true;
-          log(`[claimdrop] auto-sponsor Friendbot-funded: ${record.publicKey}`);
+          log(`[claimdrop] auto-sponsor Friendbot-${refilled ? "refilled" : "funded"}: ${record.publicKey}`);
         } catch (e) {
           lastErr = e;
           if (attempt < 3) await sleep(attempt * retryDelayMs);
@@ -142,5 +175,5 @@ export async function resolveAutoSponsor({
   } catch (e) {
     warn(`[claimdrop] could not verify auto-sponsor funding (${e.message}); server starting anyway`);
   }
-  return { secret: record.secret, publicKey: record.publicKey, created, funded };
+  return { secret: record.secret, publicKey: record.publicKey, created, funded, refilled };
 }

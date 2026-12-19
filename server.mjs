@@ -6,14 +6,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store } from "./src/store.mjs";
-import { ClaimDropService, ApiError, simulatedChain, testnetChain } from "./src/service.mjs";
+import { ClaimDropService, ApiError, simulatedChain, testnetChain, assertPlainObjectBody } from "./src/service.mjs";
+import { RateLimiter } from "./src/ratelimit.mjs";
 import { resolveAutoSponsor, AUTO_CAPS } from "./src/autosponsor.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4175);
-// Localhost by default: sender endpoints are open unless ADMIN_TOKEN is set, so
-// binding every interface would expose campaign creation/reclaim to the LAN.
-// Hosted deployments must opt in with HOST=0.0.0.0 and set ADMIN_TOKEN.
+// Localhost by default: sender endpoints are open locally unless ADMIN_TOKEN
+// is set. On a non-local bind, list/detail/reclaim ALWAYS require ADMIN_TOKEN
+// (they expose other senders' recipient names/contacts — with no token set
+// they are disabled, 401), and campaign creation is open only in capped
+// auto-sponsor demo mode; otherwise it requires the token too.
 const HOST = process.env.HOST || "127.0.0.1";
 const isLocalHost = ["127.0.0.1", "::1", "localhost"].includes(HOST);
 const DATA_DIR = process.env.CLAIMDROP_DATA_DIR || path.join(dir, "data");
@@ -41,7 +44,12 @@ if (process.env.SPONSOR_SECRET) {
     console.error(`[claimdrop] auto-sponsor setup failed (${e.message}) — check CLAIMDROP_DATA_DIR is writable (volume mounted?)`);
     process.exit(1);
   }
-  chain = testnetChain({ sponsorSecret: auto.secret, assetCode: ASSET_CODE, horizonUrl: process.env.HORIZON_URL, autoSponsor: true, caps: AUTO_CAPS });
+  try {
+    chain = testnetChain({ sponsorSecret: auto.secret, assetCode: ASSET_CODE, horizonUrl: process.env.HORIZON_URL, autoSponsor: true, caps: AUTO_CAPS });
+  } catch (e) {
+    console.error(`[claimdrop] auto-sponsor chain setup failed (${e.message}) — check HORIZON_URL/ASSET_CODE`);
+    process.exit(1);
+  }
 } else {
   chain = simulatedChain(ASSET_CODE);
 }
@@ -50,7 +58,10 @@ if (!isLocalHost && chain.mode === "testnet" && !ADMIN_TOKEN && !chain.autoSpons
   process.exit(1);
 }
 if (!isLocalHost && chain.autoSponsor && !ADMIN_TOKEN) {
-  console.log("[claimdrop] hosted auto-sponsor demo: campaign creation is OPEN within demo caps + rate limits (set ADMIN_TOKEN to gate sender endpoints)");
+  console.log("[claimdrop] hosted auto-sponsor demo: campaign creation is OPEN within demo caps + rate limits; list/detail/reclaim are DISABLED until ADMIN_TOKEN is set (they would expose other senders' recipient PII). Creators still see their own claim links in the create response.");
+}
+if (!isLocalHost && !chain.autoSponsor && !ADMIN_TOKEN) {
+  console.log("[claimdrop] WARNING: non-local bind without ADMIN_TOKEN — sender endpoints (create/list/detail/reclaim) are disabled (401) until ADMIN_TOKEN is set");
 }
 const service = new ClaimDropService({ store: new Store(DATA_DIR), chain });
 
@@ -82,20 +93,51 @@ async function readJsonBody(req) {
     chunks.push(chunk);
   }
   if (!size) return {};
+  let parsed;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     throw new ApiError(400, "request body must be valid JSON");
   }
+  // null / arrays / primitives are 400s on every endpoint, never 500s and
+  // never silently "no recipientId" in reclaim.
+  return assertPlainObjectBody(parsed);
 }
 
-function requireAdmin(req) {
-  if (!ADMIN_TOKEN) return; // local demo: open, documented in API.md / .env.example
+// Failed admin-token attempts are throttled per IP (peek before evaluating,
+// consume only on failure) so the token can't be guessed at line rate.
+const adminFailLimiter = new RateLimiter({ limit: 20, windowMs: 10 * 60_000 });
+
+function checkAdminToken(req) {
+  const ip = clientIp(req);
+  const throttle = adminFailLimiter.peek(`admin:${ip}`);
+  if (!throttle.ok) {
+    throw new ApiError(429, "too many failed admin attempts — wait and try again", { retryAfterSeconds: throttle.retryAfterSeconds });
+  }
   const given = Buffer.from(String(req.headers["x-admin-token"] ?? ""));
   const expected = Buffer.from(ADMIN_TOKEN);
   if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    adminFailLimiter.check(`admin:${ip}`); // count the failure
     throw new ApiError(401, "missing or wrong x-admin-token");
   }
+}
+
+// list/detail/reclaim: expose recipient names/contacts (PII), so on any
+// non-local bind they require ADMIN_TOKEN — and with no token configured
+// they are disabled rather than open. Local bind stays open (demo).
+function requireAdmin(req) {
+  if (ADMIN_TOKEN) return checkAdminToken(req);
+  if (isLocalHost) return;
+  throw new ApiError(401, "admin token required: set ADMIN_TOKEN on the server to enable sender list/detail/reclaim");
+}
+
+// create: token-gated when a token is set; open locally, and open on a
+// non-local bind ONLY in capped auto-sponsor demo mode (judges can create +
+// claim; the create response shows them their own links once).
+function requireCreateAdmin(req) {
+  if (ADMIN_TOKEN) return checkAdminToken(req);
+  if (isLocalHost || chain.autoSponsor) return;
+  throw new ApiError(401, "admin token required: set ADMIN_TOKEN on the server to enable campaign creation");
 }
 
 function clientIp(req) {
@@ -104,7 +146,7 @@ function clientIp(req) {
   // to X-Forwarded-For — only set it when a trusted proxy sets that header,
   // otherwise clients can spoof it to dodge per-IP limits (global caps remain).
   if (process.env.TRUST_PROXY === "1") {
-    const xff = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+    const xff = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim().slice(0, 64);
     if (xff) return xff;
   }
   return req.socket.remoteAddress ?? "unknown";
@@ -118,24 +160,41 @@ async function handleApi(req, res, url) {
     if (method === "GET" && url.pathname === "/api/proof") {
       // DATA_DIR may be a fresh volume (hosting); fall back to the proof
       // bundled with the repo so the Proof view works on a hosted demo.
+      // A corrupt/unreadable proof file degrades to available:false (trying
+      // the next candidate first) — never a 500.
       const candidates = [path.join(DATA_DIR, "proof.json"), path.join(dir, "data", "proof.json")];
-      const proofFile = candidates.find((f) => fs.existsSync(f)) ?? candidates[0];
-      if (!fs.existsSync(proofFile)) return sendJson(res, 200, { available: false, note: "Run `npm run proof` to generate real testnet proof." });
-      return sendJson(res, 200, { available: true, ...JSON.parse(fs.readFileSync(proofFile, "utf8")) });
+      let sawCorrupt = false;
+      for (const proofFile of candidates) {
+        if (!fs.existsSync(proofFile)) continue;
+        try {
+          const proof = JSON.parse(fs.readFileSync(proofFile, "utf8"));
+          if (proof && typeof proof === "object" && !Array.isArray(proof)) {
+            return sendJson(res, 200, { available: true, ...proof });
+          }
+          sawCorrupt = true;
+        } catch { sawCorrupt = true; }
+      }
+      return sendJson(res, 200, {
+        available: false,
+        note: sawCorrupt
+          ? "Proof file is corrupt/unreadable — re-run `npm run proof` to regenerate real testnet proof."
+          : "Run `npm run proof` to generate real testnet proof.",
+      });
     }
     if (method === "POST" && url.pathname === "/api/campaigns") {
-      requireAdmin(req);
+      requireCreateAdmin(req);
       return sendJson(res, 201, await service.createCampaign({ ...(await readJsonBody(req)), ip: clientIp(req) }));
     }
     if (method === "GET" && url.pathname === "/api/campaigns") {
       requireAdmin(req);
       return sendJson(res, 200, service.listCampaigns());
     }
-    if (parts[1] === "campaigns" && parts[2]) {
+    // Exact segment counts: /api/campaigns/:id/share-card/extra is not a route.
+    if (parts[0] === "api" && parts[1] === "campaigns" && parts[2]) {
       const id = decodeURIComponent(parts[2]);
       if (method === "GET" && parts.length === 3) { requireAdmin(req); return sendJson(res, 200, service.getCampaign(id)); }
-      if (method === "GET" && parts[3] === "share-card") return sendJson(res, 200, service.shareCard(id));
-      if (method === "POST" && parts[3] === "reclaim") {
+      if (method === "GET" && parts.length === 4 && parts[3] === "share-card") return sendJson(res, 200, service.shareCard(id));
+      if (method === "POST" && parts.length === 4 && parts[3] === "reclaim") {
         requireAdmin(req);
         return sendJson(res, 200, await service.reclaim(id, await readJsonBody(req)));
       }
@@ -158,6 +217,10 @@ async function handleApi(req, res, url) {
 }
 
 function handleStatic(req, res, url) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.setHeader("Allow", "GET, HEAD");
+    return sendJson(res, 405, { error: "method not allowed" });
+  }
   let pathname;
   try {
     pathname = decodeURIComponent(url.pathname);
@@ -177,15 +240,28 @@ function handleStatic(req, res, url) {
       }
       return sendJson(res, 404, { error: "not found" });
     }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] ?? "application/octet-stream", "Cache-Control": "no-store", ...SECURITY_HEADERS });
-    res.end(data);
+    res.writeHead(200, { "Content-Type": MIME[path.extname(filePath)] ?? "application/octet-stream", "Content-Length": data.length, "Cache-Control": "no-store", ...SECURITY_HEADERS });
+    res.end(req.method === "HEAD" ? undefined : data);
   });
+}
+
+const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
+function hostAllowed(req) {
+  if (!isLocalHost) return true; // hosted: platform domain is not known here
+  // Localhost mode: only answer to localhost Host headers, so a malicious
+  // website can't DNS-rebind its way into the open local sender endpoints.
+  const host = String(req.headers.host ?? "").trim().toLowerCase();
+  const hostname = host.startsWith("[")
+    ? host.slice(1, host.indexOf("]"))
+    : host.split(":")[0];
+  return LOCAL_HOSTNAMES.has(hostname);
 }
 
 const server = http.createServer((req, res) => {
   // A malformed request must never take the process down (one bad URL used to
   // crash the server via an uncaught URIError in decodeURIComponent).
   try {
+    if (!hostAllowed(req)) return sendJson(res, 403, { error: "host not allowed" });
     const url = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
     // Never log claim codes: they travel in POST bodies / URL fragments, not query strings.
     if (url.pathname.startsWith("/api/")) handleApi(req, res, url);
@@ -200,7 +276,9 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`[claimdrop] http://${HOST}:${PORT} mode=${chain.mode} network=testnet asset=${chain.asset.code}${chain.sponsor ? ` sponsor=${chain.sponsor}` : ""}`);
   if (chain.mode === "demo-simulated") console.log("[claimdrop] DEMO SIMULATION — set SPONSOR_SECRET (testnet) for real testnet transactions");
-  if (!ADMIN_TOKEN) console.log(chain.autoSponsor
-    ? "[claimdrop] ADMIN_TOKEN unset — sender endpoints open within auto-demo caps"
-    : "[claimdrop] ADMIN_TOKEN unset — sender endpoints open (local demo only)");
+  if (!ADMIN_TOKEN) console.log(chain.autoSponsor && !isLocalHost
+    ? "[claimdrop] ADMIN_TOKEN unset — campaign creation open within auto-demo caps; list/detail/reclaim disabled (401) until ADMIN_TOKEN is set"
+    : isLocalHost
+      ? "[claimdrop] ADMIN_TOKEN unset — sender endpoints open (local demo only)"
+      : "[claimdrop] ADMIN_TOKEN unset — sender endpoints disabled (401) on this non-local bind");
 });

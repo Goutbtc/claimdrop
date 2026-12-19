@@ -3,7 +3,7 @@
 :root{
   --bg:#060a12; --panel:rgba(13,20,34,.72); --panel-2:rgba(17,27,45,.85);
   --line:rgba(125,211,252,.11); --line-strong:rgba(125,211,252,.22);
-  --text:#e6f0fa; --muted:#93a7bd; --dim:#64798f;
+  --text:#e6f0fa; --muted:#93a7bd; --dim:#7a90a8;
   --teal:#2dd4bf; --sky:#38bdf8; --violet:#a78bfa; --amber:#fbbf24; --red:#fb7185; --green:#34d399;
   --grad:linear-gradient(92deg,var(--teal),var(--sky) 55%,var(--violet));
   --display:"Avenir Next","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",sans-serif;
@@ -71,7 +71,7 @@ button{font-family:inherit;cursor:pointer}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
 .pill-testnet{color:var(--amber)!important;border:1px solid rgba(251,191,36,.35);padding:1px 7px;border-radius:99px;background:rgba(251,191,36,.08)}
 .mock-banner{max-width:1180px;margin:8px auto 0;padding:7px 12px;border:1px solid rgba(251,191,36,.38);
-  background:rgba(251,191,36,.07);border-radius:9px;font-size:12.5px;color:#fde68a;width:calc(100% - 32px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  background:rgba(251,191,36,.07);border-radius:9px;font-size:12.5px;line-height:1.45;color:#fde68a;width:calc(100% - 32px);overflow-wrap:break-word}
 .mock-banner strong{text-transform:uppercase;letter-spacing:.08em;font-size:11px}
 
 /* ticker tape */
@@ -283,7 +283,6 @@ code{font-family:var(--mono);font-size:.88em;background:rgba(56,189,248,.1);padd
   .brand-mark{width:30px;height:30px}
   .brand-name{font-size:18px}
   .brand-sub{display:none}
-  .site-nav{margin-left:auto;max-width:62%}
   .site-nav a{padding:5px 9px;font-size:12px}
   .statusbar-inner{padding:4px 12px;gap:12px;font-size:10.5px}
   .ticker-track{padding:4px 0;font-size:10.5px}
@@ -330,9 +329,9 @@ body,.site-header,.panel,.stat,.how-step,.table-wrap,.claim-card,.modal,.toast{t
   --line:rgba(3,105,161,.14); --line-strong:rgba(3,105,161,.28);
   --text:#0b1c2c; --muted:#3d556e; --dim:#4d657c;
   --teal:#0f766e; --sky:#0369a1; --violet:#6d28d9; --amber:#92400e; --red:#be123c; --green:#047857;
-  --grad:linear-gradient(92deg,#0d9488,#0284c7 55%,#7c3aed);
+  --grad:linear-gradient(92deg,#0f766e,#0369a1 55%,#6d28d9);
 }
-:root[data-theme="light"] html{scrollbar-color:#a8c4da var(--bg)}
+html[data-theme="light"]{scrollbar-color:#a8c4da var(--bg)}
 :root[data-theme="light"] ::selection{background:rgba(2,132,199,.25)}
 :root[data-theme="light"] .aurora{background:
   radial-gradient(900px 420px at 85% -10%,rgba(167,139,250,.22),transparent 60%),
@@ -400,8 +399,19 @@ body,.site-header,.panel,.stat,.how-step,.table-wrap,.claim-card,.modal,.toast{t
 :root[data-theme="light"] code{background:rgba(2,132,199,.12);color:#075985}
 :root[data-theme="light"] :focus-visible{outline-color:rgba(2,132,199,.9);box-shadow:0 0 0 4px rgba(2,132,199,.2)}
 @media (max-width:560px){
-  .site-nav{max-width:calc(62% - 42px)}
-  .theme-toggle{width:32px;height:32px}
+  .theme-toggle{width:32px;height:32px;margin-left:auto}
+  /* Nav gets its own full-width row: all four links visible, no masked
+     horizontal scroll hiding "Proof & method" off-screen. */
+  .header-main{row-gap:6px}
+  .site-nav{order:3;flex-basis:100%;max-width:none;margin-left:0;overflow:visible;
+    -webkit-mask-image:none;mask-image:none;gap:4px}
+  .site-nav a{flex:1;text-align:center;padding:6px 4px;font-size:11.5px;line-height:1.2;white-space:normal}
+  .mock-banner{white-space:normal}
+  .statusbar-inner{flex-wrap:wrap;overflow:visible;white-space:normal;row-gap:2px;
+    -webkit-mask-image:none;mask-image:none}
+  .eyebrow{white-space:normal;overflow:visible;text-overflow:clip}
 }
+/* Load-bearing: light .btn/.chip backgrounds above out-specify the base
+   .btn.primary/.chip[aria-pressed] gradient, so restate it at light scope. */
 :root[data-theme="light"] .btn.primary{background:var(--grad)}
 :root[data-theme="light"] .chip[aria-pressed="true"]{background:var(--grad)}

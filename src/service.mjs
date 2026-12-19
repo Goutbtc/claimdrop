@@ -21,6 +21,24 @@ export class ApiError extends Error {
   }
 }
 
+// Request bodies must be plain objects: JSON null / arrays / primitives used
+// to fall through destructuring into 500s (or silently mean "all recipients"
+// in reclaim). Reject them as the 400s they are.
+export function assertPlainObjectBody(input) {
+  if (input === undefined) return {};
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new ApiError(400, "request body must be a JSON object");
+  }
+  return input;
+}
+
+// IDs are cmp_/rcp_ + 12 base64url chars. Validate shape/length BEFORE any
+// rate-limiter key is built from them, so huge ids can't bloat limiter state.
+const CAMPAIGN_ID_RE = /^cmp_[A-Za-z0-9_-]{1,32}$/;
+const RECIPIENT_ID_RE = /^rcp_[A-Za-z0-9_-]{1,32}$/;
+export const isCampaignId = (v) => typeof v === "string" && CAMPAIGN_ID_RE.test(v);
+export const isRecipientId = (v) => typeof v === "string" && RECIPIENT_ID_RE.test(v);
+
 export function simulatedChain(assetCode = "CDROP") {
   const fakeHash = (label) => sha256Hex(`claimdrop-simulated:${label}:${Date.now()}:${Math.random()}`);
   return {
@@ -49,8 +67,8 @@ export function testnetChain({ sponsorSecret, assetCode = "CDROP", horizonUrl, a
     async createBalances(items, expiresAtSec) {
       return createClaimableBalances({ server, sponsorKp, asset, items, expiresAtSec });
     },
-    async claim({ recipientKp, balanceId }) {
-      return claimSponsored({ server, sponsorKp, recipientKp, asset, balanceId });
+    async claim({ recipientKp, balanceId, amount }) {
+      return claimSponsored({ server, sponsorKp, recipientKp, asset, balanceId, amount });
     },
     async reclaim(balanceIds) {
       return reclaimBalances({ server, sponsorKp, balanceIds });
@@ -95,23 +113,37 @@ export class ClaimDropService {
     };
   }
 
-  async createCampaign({ title, csv, expiryDays, expiresAt, assetCode, ip } = {}) {
+  async createCampaign(input = {}) {
+    const { title, csv, expiryDays, expiresAt, assetCode, ip } = assertPlainObjectBody(input);
     if (typeof title !== "string" || !title.trim() || title.trim().length > 80) {
       throw new ApiError(400, "title is required (max 80 characters)");
     }
-    if (assetCode && assetCode !== this.chain.asset.code) {
-      throw new ApiError(400, `unsupported assetCode "${assetCode}" — this server is configured for ${this.chain.asset.code}`);
+    if (assetCode !== undefined && assetCode !== this.chain.asset.code) {
+      const shown = typeof assetCode === "string" ? assetCode.slice(0, 24) : typeof assetCode;
+      throw new ApiError(400, `unsupported assetCode "${shown}" — this server is configured for ${this.chain.asset.code}`);
     }
+    if (typeof csv !== "string") throw new ApiError(400, "csv is required (string)");
     const nowMs = this.now();
     let expiresAtMs;
-    if (expiresAt) {
-      expiresAtMs = Date.parse(expiresAt);
-      if (!Number.isFinite(expiresAtMs)) throw new ApiError(400, "expiresAt must be an ISO date/time");
+    if (expiresAt !== undefined) {
+      // Strict types: a JSON number/bool/object must not be coerced by
+      // Date.parse into some unintended date.
+      if (typeof expiresAt !== "string"
+          || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(expiresAt.trim())) {
+        throw new ApiError(400, "expiresAt must be an ISO date/time string");
+      }
+      expiresAtMs = Date.parse(expiresAt.trim());
+      if (!Number.isFinite(expiresAtMs)) throw new ApiError(400, "expiresAt must be an ISO date/time string");
     } else {
-      const days = expiryDays === undefined ? 30 : Number(expiryDays);
-      if (!Number.isFinite(days) || days <= 0 || days > 365) throw new ApiError(400, "expiryDays must be between 0 and 365");
+      const days = expiryDays === undefined ? 30 : expiryDays;
+      if (typeof days !== "number" || !Number.isFinite(days) || days <= 0 || days > 365) {
+        throw new ApiError(400, "expiryDays must be a number between 0 and 365");
+      }
       expiresAtMs = nowMs + days * 86_400_000;
     }
+    // On-chain predicates are second-granular; truncate so the stored expiry,
+    // effectiveStatus and the claimable-balance predicate all agree exactly.
+    expiresAtMs = Math.floor(expiresAtMs / 1000) * 1000;
     if (expiresAtMs < nowMs + 30_000) throw new ApiError(400, "expiry must be at least 30 seconds in the future");
     if (expiresAtMs > nowMs + 366 * 86_400_000) throw new ApiError(400, "expiry must be within about a year");
 
@@ -204,6 +236,7 @@ export class ClaimDropService {
   }
 
   getCampaign(id) {
+    if (!isCampaignId(id)) throw new ApiError(404, "campaign not found");
     const campaign = this.store.getCampaign(id);
     if (!campaign) throw new ApiError(404, "campaign not found");
     const nowMs = this.now();
@@ -222,6 +255,7 @@ export class ClaimDropService {
   }
 
   shareCard(id) {
+    if (!isCampaignId(id)) throw new ApiError(404, "campaign not found");
     const campaign = this.store.getCampaign(id);
     if (!campaign) throw new ApiError(404, "campaign not found");
     const s = summarizeCampaign(campaign, this.now());
@@ -243,21 +277,35 @@ export class ClaimDropService {
   }
 
   _authorizeClaim({ campaignId, recipientId, code, ip, action = "preview" }) {
+    // Validate id/code shape BEFORE building any rate-limiter key from them.
+    if (!isCampaignId(campaignId) || !isRecipientId(recipientId)) {
+      throw new ApiError(400, "invalid campaignId/recipientId");
+    }
+    if (typeof code !== "string" || !code || code.length > 128) {
+      throw new ApiError(403, "invalid claim code");
+    }
     // Separate bucket per action: preview+claim+pay used to share one 10/10min
     // budget, so a few retries (or a claim race) locked the recipient out of
-    // paying. Guessing is still infeasible (192-bit codes).
-    const rl = this.rateLimiter.check(`${action}:${ip ?? "unknown"}:${campaignId}:${recipientId}`);
+    // paying. Guessing is still infeasible (192-bit codes). This per-IP
+    // bucket is the pre-auth guessing throttle.
+    const rl = this.rateLimiter.check(`${action}:${String(ip ?? "unknown").slice(0, 64)}:${campaignId}:${recipientId}`);
     if (!rl.ok) throw new ApiError(429, "too many attempts — wait and try again", { retryAfterSeconds: rl.retryAfterSeconds });
-    if (action === "claim" || action === "pay") {
-      const g = this._globalLimiter.check("global-claim-pay");
-      if (!g.ok) throw new ApiError(429, "too many claims/payments right now — wait and try again", { retryAfterSeconds: g.retryAfterSeconds });
-    }
     const { campaign, recipient } = this._findRecipient(campaignId, recipientId);
     if (!verifyClaimCode(code, recipient.codeHash)) throw new ApiError(403, "invalid claim code");
     return { campaign, recipient };
   }
 
-  preview({ campaignId, recipientId, code, ip } = {}) {
+  // Global sponsor-fee cap. Consumed ONLY by authenticated requests that are
+  // actually about to hit the chain (called from claim/pay after auth +
+  // status/amount validation): unauthenticated spray must not be able to
+  // exhaust it and lock out every real claimant.
+  _checkGlobalChainBudget() {
+    const g = this._globalLimiter.check("global-claim-pay");
+    if (!g.ok) throw new ApiError(429, "too many claims/payments right now — wait and try again", { retryAfterSeconds: g.retryAfterSeconds });
+  }
+
+  preview(input = {}) {
+    const { campaignId, recipientId, code, ip } = assertPlainObjectBody(input);
     const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "preview" });
     const status = effectiveStatus(recipient, Date.parse(campaign.expiresAt), this.now());
     if (status === "claimed") throw new ApiError(409, "already claimed");
@@ -269,7 +317,8 @@ export class ClaimDropService {
     };
   }
 
-  async claim({ campaignId, recipientId, code, ip } = {}) {
+  async claim(input = {}) {
+    const { campaignId, recipientId, code, ip } = assertPlainObjectBody(input);
     const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "claim" });
     const nowMs = this.now();
     const status = effectiveStatus(recipient, Date.parse(campaign.expiresAt), nowMs);
@@ -280,10 +329,11 @@ export class ClaimDropService {
     const recipientKp = deriveRecipientKeypair(code);
     if (recipientKp.publicKey() !== recipient.account) throw new ApiError(403, "invalid claim code"); // defence in depth
     if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a claim for this recipient is already in progress");
+    this._checkGlobalChainBudget(); // authenticated + chain-bound only
     this._inFlight.add(recipient.id);
     let result;
     try {
-      result = await this.chain.claim({ recipientKp, balanceId: recipient.balanceId });
+      result = await this.chain.claim({ recipientKp, balanceId: recipient.balanceId, amount: recipient.amount });
     } catch (e) {
       this._inFlight.delete(recipient.id);
       throw new ApiError(502, "claim transaction failed on testnet — your claim is still pending, try again", { detail: horizonErrorDetail(e) });
@@ -303,13 +353,21 @@ export class ClaimDropService {
     };
   }
 
-  async pay({ campaignId, recipientId, code, destination, amount, ip } = {}) {
+  async pay(input = {}) {
+    const { campaignId, recipientId, code, destination, amount, ip } = assertPlainObjectBody(input);
     const { campaign, recipient } = this._authorizeClaim({ campaignId, recipientId, code, ip, action: "pay" });
     if (recipient.status !== "claimed") throw new ApiError(409, "claim first, then you can pay");
     if (!isValidAccountId(destination)) throw new ApiError(400, "destination must be a valid Stellar account id (G...)");
     if (destination === recipient.account) throw new ApiError(400, "destination is your own account");
     // JSON numbers like 0.0000001 stringify as "1e-7"; normalise via toFixed(7)
     // so the smallest valid amount is not rejected. Strings pass through.
+    // A JSON number with more than 7 decimals must be rejected, not silently
+    // rounded by toFixed(7) into a different payment. (0.1+0.2-style floats
+    // are >7dp as written and are rejected too — send a string instead.)
+    if (typeof amount === "number" && Number.isFinite(amount)
+        && Number(amount.toFixed(7)) !== amount) {
+      throw new ApiError(400, "amount must be a positive number with max 7 decimals");
+    }
     const amountStr = typeof amount === "string" ? amount
       : typeof amount === "number" && Number.isFinite(amount) ? amount.toFixed(7) : "";
     const stroops = amountToStroops(amountStr);
@@ -324,6 +382,7 @@ export class ClaimDropService {
     // before any payment is recorded — overspending in demo mode and burning
     // sponsor fee-bump fees on failing inner txs in testnet mode.
     if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a payment for this recipient is already in progress");
+    this._checkGlobalChainBudget(); // authenticated + chain-bound only
     this._inFlight.add(recipient.id);
     let result;
     try {
@@ -346,7 +405,12 @@ export class ClaimDropService {
     };
   }
 
-  async reclaim(campaignId, { recipientId } = {}) {
+  async reclaim(campaignId, input = {}) {
+    const { recipientId } = assertPlainObjectBody(input);
+    if (recipientId !== undefined && !isRecipientId(recipientId)) {
+      throw new ApiError(400, "recipientId must be a non-empty recipient id string when present");
+    }
+    if (!isCampaignId(campaignId)) throw new ApiError(404, "campaign not found");
     const campaign = this.store.getCampaign(campaignId);
     if (!campaign) throw new ApiError(404, "campaign not found");
     const nowMs = this.now();
@@ -375,12 +439,23 @@ export class ClaimDropService {
         this._inFlight.delete(guardKey);
       }
       const byBalance = new Map(results.map((x) => [x.balanceId, x]));
+      const done = [];
       for (const r of targets) {
+        const res = byBalance.get(r.balanceId);
+        // Stellar layer reports per-balance status: only mark reclaimed when
+        // the balance was actually reclaimed or is confirmed already gone.
+        // A failed balance stays expired so a later reclaim can retry it.
+        if (!res || res.status === "failed") {
+          skipped.push({ recipientId: r.id, reason: "reclaim failed on testnet — retry" });
+          continue;
+        }
         r.status = "reclaimed";
-        r.reclaimTx = byBalance.get(r.balanceId)?.txHash ?? null;
+        r.reclaimTx = res.txHash ?? null;
         r.reclaimedAt = new Date(nowMs).toISOString();
+        done.push(r);
       }
       this.store.save();
+      targets.length = 0; targets.push(...done);
     }
     const simulated = campaign.mode === "demo-simulated";
     return {
