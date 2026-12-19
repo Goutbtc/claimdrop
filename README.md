@@ -4,6 +4,9 @@ Pay people who have no wallet and no XLM. Upload a CSV, send each person a
 claim link, and they claim on Stellar into a brand-new 0-XLM account.
 Unclaimed funds are reclaimable by the sender after expiry.
 
+**Live demo:** https://claimdrop-production.up.railway.app ·
+**Demo video:** https://youtu.be/3pE7so7Uu5A
+
 **Stellar Hacks: Full Orbit entry. Testnet only — no mainnet, no real funds.**
 The network passphrase is hardcoded to Stellar testnet in `src/stellar.mjs`,
 so this code cannot move mainnet funds even if given a mainnet secret.
@@ -175,7 +178,7 @@ All JSON. Errors are `{error: "human message"}` (plus optional
 | `GET /api/campaigns/:id` | sender | Campaign detail + recipients (status, account, balanceId, claim/reclaim tx). No codes or code hashes. |
 | `GET /api/campaigns/:id/share-card` | public | Aggregate only (no names/contacts): counts, amounts, expiry, mode, headline/subline for share-card rendering. |
 | `POST /api/claim/preview` | recipient | `{campaignId, recipientId, code}` — validate code without claiming. 403 wrong code, 404 unknown, 409 already claimed, 410 expired/reclaimed, 429 rate-limited. |
-| `POST /api/claim` | recipient | Execute the sponsored create + trustline + claim in one tx. Returns tx hash, explorer link (testnet mode only), `simulated` flag, and `recipientSecret` shown once. 409 if already claimed; 502 on-chain failure (claim stays pending). |
+| `POST /api/claim` | recipient | Execute the sponsored create + trustline + claim in one tx. Returns tx hash, explorer link (testnet mode only), `simulated` flag, and `recipientSecret` shown once. 409 if already claimed; 502 definitive on-chain failure (claim stays pending); 502 with `ambiguous:true` + tx hash if the outcome could not be confirmed (may have landed — check before retrying); 503 if the tx queue is full (nothing submitted). Ambiguous submits are reconciled by polling Horizon for the pre-captured tx hash, then by balance/account state. Campaign creation that only partially lands returns the partial campaign + its claim codes (`partial:true`) instead of discarding them. |
 | `POST /api/pay` | recipient | `{campaignId, recipientId, code, destination, amount}` — fee-bump payment from the claimed account; sponsor pays the fee, recipient XLM stays 0. 400 bad destination/amount, 409 not claimed yet. |
 | `POST /api/campaigns/:id/reclaim` | sender | After expiry only; `{recipientId?}` (omit to reclaim all expired pending). Returns reclaimed + skipped with reasons. |
 | `GET /api/proof` | public | Real testnet proof JSON (`data/proof.json`), or `{available:false}` if no proof run yet. Public data only, no secrets. |
@@ -193,6 +196,10 @@ unclaimed balance (45-second expiry) was reclaimed by the sender after
 expiry; Grace's balance remains pending/claimable (30-day expiry). Every
 hash below was re-verified on Horizon (`successful=true` for all).
 Machine-readable copy: `data/proof.json`, served at `GET /api/proof`.
+
+Note: the proof run below used its own sponsor/issuer (`GASP3N6…7YE`); the
+live hosted demo uses a different, auto-generated sponsor per deployment
+(see `GET /api/health`) — same flow, different account.
 
 Accounts: sponsor + CDROP issuer
 `GASP3N6TWVFSRG2DWVR5OJLKDAIG6RAAFB4W2VR3LSOG7PHHVRRPT7YE` · Ada (claimed)

@@ -10,8 +10,18 @@ import { RateLimiter } from "./ratelimit.mjs";
 import {
   horizonServer, makeAsset, deriveRecipientKeypair, isValidAccountId,
   createClaimableBalances, claimSponsored, reclaimBalances, feeBumpPayment,
-  explorerTx, horizonErrorDetail,
+  explorerTx, horizonErrorDetail, checkClaimState, reconcileTransaction, isQueueError,
 } from "./stellar.mjs";
+
+// An ambiguous chain error may have landed: never report it as a plain
+// failure / "still pending". Queue errors are the opposite: pre-submit,
+// nothing was sent, honest 503.
+export const isAmbiguousChainError = (e) =>
+  e?.classification === "ambiguous" || e?.reconciled === "unknown";
+function queueApiError(e) {
+  return new ApiError(503, "server busy — transaction queue is full, nothing was submitted; retry shortly",
+    { detail: horizonErrorDetail(e), preSubmit: true });
+}
 
 export class ApiError extends Error {
   constructor(status, message, extra = {}) {
@@ -76,6 +86,16 @@ export function testnetChain({ sponsorSecret, assetCode = "CDROP", horizonUrl, a
     async pay({ recipientKp, destination, amount }) {
       return feeBumpPayment({ server, sponsorKp, recipientKp, destination, asset, amount });
     },
+    // Reconciliation hooks for ambiguous claim/pay (tx-hash polling already
+    // happened in stellar.mjs; these are the second layer).
+    async checkClaim({ recipient, amount }) {
+      return checkClaimState(server, {
+        recipientPub: recipient.account, asset, balanceId: recipient.balanceId, amount,
+      });
+    },
+    async txStatus(txHash) {
+      return reconcileTransaction(server, txHash, { attempts: 3, delaysMs: [1000, 2000] });
+    },
   };
 }
 
@@ -113,6 +133,22 @@ export class ClaimDropService {
     };
   }
 
+  // Persist after an on-chain success must never swallow the result: if the
+  // disk write fails, callers still return codes/secret with a loud warning
+  // (the in-memory state is correct; only durability is at risk).
+  _trySave() {
+    try { this.store.save(); return true; } catch { return false; }
+  }
+  _persistCampaign(campaign) {
+    try {
+      this.store.addCampaign(campaign);
+      return true;
+    } catch {
+      // addCampaign pushes before saving; one retry covers transient errors.
+      return this._trySave();
+    }
+  }
+
   async createCampaign(input = {}) {
     const { title, csv, expiryDays, expiresAt, assetCode, ip } = assertPlainObjectBody(input);
     if (typeof title !== "string" || !title.trim() || title.trim().length > 80) {
@@ -128,9 +164,17 @@ export class ClaimDropService {
     if (expiresAt !== undefined) {
       // Strict types: a JSON number/bool/object must not be coerced by
       // Date.parse into some unintended date.
-      if (typeof expiresAt !== "string"
-          || !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(expiresAt.trim())) {
-        throw new ApiError(400, "expiresAt must be an ISO date/time string");
+      const m = typeof expiresAt === "string"
+        ? /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(expiresAt.trim())
+        : null;
+      if (!m) throw new ApiError(400, "expiresAt must be an ISO date/time string");
+      // Round-trip check: Date.parse("2027-02-31") silently becomes Mar 3.
+      // Reject impossible dates/times rather than shifting the expiry.
+      const [yy, mo, dd, hh = 0, mi = 0, ss = 0] = m.slice(1).map((v) => (v === undefined ? 0 : Number(v)));
+      const probe = new Date(Date.UTC(yy, mo - 1, dd));
+      if (probe.getUTCFullYear() !== yy || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== dd
+          || hh > 23 || mi > 59 || ss > 59) {
+        throw new ApiError(400, "expiresAt is not a real calendar date/time");
       }
       expiresAtMs = Date.parse(expiresAt.trim());
       if (!Number.isFinite(expiresAtMs)) throw new ApiError(400, "expiresAt must be an ISO date/time string");
@@ -182,6 +226,43 @@ export class ClaimDropService {
       return { ...r, code, account };
     });
 
+    // Campaign id up front so claim links can be formed (and returned for
+    // recovery) even when creation only partially lands.
+    const campaignId = newId("cmp_");
+    const simulated = this.chain.mode === "demo-simulated";
+    const buildCampaign = (rows, createdRows, partial) => ({
+      id: campaignId,
+      title: title.trim(),
+      mode: this.chain.mode,
+      asset: this.chain.asset,
+      ...(partial ? { partial: true } : {}),
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      recipients: rows.map((r, i) => ({
+        id: newId("rcp_"),
+        name: r.name,
+        contact: r.contact,
+        amount: r.amount,
+        stroops: r.stroops,
+        account: r.account,
+        balanceId: createdRows[i].balanceId,
+        createTx: createdRows[i].txHash,
+        codeHash: hashClaimCode(r.code),
+        status: "pending",
+        claimTx: null, claimedAt: null, reclaimTx: null, reclaimedAt: null,
+        payments: [],
+      })),
+    });
+    const recipientViews = (campaign, rows) => campaign.recipients.map((r, i) => ({
+      id: r.id, name: r.name, contact: r.contact, amount: r.amount, status: "pending",
+      account: r.account, balanceId: r.balanceId, createTx: r.createTx,
+      explorer: simulated ? null : explorerTx(r.createTx),
+      claimCode: rows[i].code,
+      claimUrl: `/claim.html#c=${campaign.id}&r=${r.id}&k=${rows[i].code}`,
+    }));
+    const codesWarning = "Claim codes/links below are shown ONCE. Anyone with a full link can claim that recipient's funds — send each link only to its recipient.";
+    const saveWarning = "WARNING: balances were created on-chain but saving the campaign to disk FAILED. Copy every claim link below NOW — if the server restarts before a successful save, these links are the only record.";
+
     let created;
     try {
       created = await this.chain.createBalances(
@@ -189,45 +270,58 @@ export class ClaimDropService {
         Math.floor(expiresAtMs / 1000),
       );
     } catch (e) {
+      // Partial batches already landed on-chain: persist + return that
+      // partial campaign with its codes instead of discarding them (the
+      // balances exist and are claimable; losing the codes strands funds).
+      const partial = Array.isArray(e?.partialResults) ? e.partialResults : [];
+      if (partial.length > 0 && partial.length < prepared.length) {
+        const rows = prepared.slice(0, partial.length);
+        const campaign = buildCampaign(rows, partial, true);
+        const persisted = this._persistCampaign(campaign);
+        const ambiguous = isAmbiguousChainError(e);
+        return {
+          campaign: summarizeCampaign(campaign, nowMs),
+          simulated,
+          partial: true,
+          persisted,
+          createdCount: partial.length,
+          failedCount: prepared.length - partial.length,
+          notCreated: prepared.slice(partial.length).map((r) => ({ name: r.name, contact: r.contact, amount: r.amount })),
+          ...(ambiguous && e.txHash ? { ambiguousTxHash: e.txHash, ambiguousExplorer: simulated ? null : explorerTx(e.txHash) } : {}),
+          warning: `${persisted ? "" : `${saveWarning} `}PARTIAL CAMPAIGN: only ${partial.length} of ${prepared.length} balances were created${ambiguous ? "; the next batch's outcome is UNKNOWN and may still have landed on-chain (check the tx hash) — do not re-create those recipients until you have checked" : "; the rest were NOT created and can be put in a new campaign"}. ${codesWarning}`,
+          detail: horizonErrorDetail(e),
+          recipients: recipientViews(campaign, rows),
+        };
+      }
+      if (isQueueError(e) && partial.length === 0) throw queueApiError(e);
+      if (isAmbiguousChainError(e)) {
+        // Nothing confirmed landed, but the batch may have: return the codes
+        // for recovery with the tx hash instead of pretending it simply failed.
+        throw new ApiError(502,
+          "campaign creation outcome UNKNOWN — the transaction may have landed on-chain. Do not re-create until you check the tx hash; claim codes are included for recovery",
+          {
+            detail: horizonErrorDetail(e), ambiguous: true,
+            txHash: e.txHash ?? null,
+            explorer: !simulated && e.txHash ? explorerTx(e.txHash) : null,
+            campaignId,
+            recipients: prepared.map((r) => ({
+              name: r.name, contact: r.contact, amount: r.amount, account: r.account,
+              claimCode: r.code,
+            })),
+          });
+      }
       throw new ApiError(502, "failed to create claimable balances on testnet — campaign not saved", { detail: horizonErrorDetail(e) });
     }
     if (created.length !== prepared.length) throw new ApiError(502, "chain adapter returned wrong number of balances");
 
-    const campaign = {
-      id: newId("cmp_"),
-      title: title.trim(),
-      mode: this.chain.mode,
-      asset: this.chain.asset,
-      createdAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      recipients: prepared.map((r, i) => ({
-        id: newId("rcp_"),
-        name: r.name,
-        contact: r.contact,
-        amount: r.amount,
-        stroops: r.stroops,
-        account: r.account,
-        balanceId: created[i].balanceId,
-        createTx: created[i].txHash,
-        codeHash: hashClaimCode(r.code),
-        status: "pending",
-        claimTx: null, claimedAt: null, reclaimTx: null, reclaimedAt: null,
-        payments: [],
-      })),
-    };
-    this.store.addCampaign(campaign);
-    const simulated = this.chain.mode === "demo-simulated";
+    const campaign = buildCampaign(prepared, created, false);
+    const persisted = this._persistCampaign(campaign);
     return {
       campaign: summarizeCampaign(campaign, nowMs),
       simulated,
-      warning: "Claim codes/links below are shown ONCE. Anyone with a full link can claim that recipient's funds — send each link only to its recipient.",
-      recipients: campaign.recipients.map((r, i) => ({
-        id: r.id, name: r.name, contact: r.contact, amount: r.amount, status: "pending",
-        account: r.account, balanceId: r.balanceId, createTx: r.createTx,
-        explorer: simulated ? null : explorerTx(r.createTx),
-        claimCode: prepared[i].code,
-        claimUrl: `/claim.html#c=${campaign.id}&r=${r.id}&k=${prepared[i].code}`,
-      })),
+      persisted,
+      warning: persisted ? codesWarning : `${saveWarning} ${codesWarning}`,
+      recipients: recipientViews(campaign, prepared),
     };
   }
 
@@ -279,18 +373,22 @@ export class ClaimDropService {
   _authorizeClaim({ campaignId, recipientId, code, ip, action = "preview" }) {
     // Validate id/code shape BEFORE building any rate-limiter key from them.
     if (!isCampaignId(campaignId) || !isRecipientId(recipientId)) {
-      throw new ApiError(400, "invalid campaignId/recipientId");
+      throw new ApiError(400, "invalid campaignId/recipientId — open the full claim link; a bare code alone cannot locate the payment");
     }
     if (typeof code !== "string" || !code || code.length > 128) {
       throw new ApiError(403, "invalid claim code");
     }
+    // Existence BEFORE the limiter: sprayed fake campaign/recipient ids must
+    // not create limiter entries (that filled the map and, via the overflow
+    // bucket, locked out legitimate new keys). Only real recipients get a
+    // guessing-throttle bucket.
+    const { campaign, recipient } = this._findRecipient(campaignId, recipientId);
     // Separate bucket per action: preview+claim+pay used to share one 10/10min
     // budget, so a few retries (or a claim race) locked the recipient out of
     // paying. Guessing is still infeasible (192-bit codes). This per-IP
     // bucket is the pre-auth guessing throttle.
     const rl = this.rateLimiter.check(`${action}:${String(ip ?? "unknown").slice(0, 64)}:${campaignId}:${recipientId}`);
     if (!rl.ok) throw new ApiError(429, "too many attempts — wait and try again", { retryAfterSeconds: rl.retryAfterSeconds });
-    const { campaign, recipient } = this._findRecipient(campaignId, recipientId);
     if (!verifyClaimCode(code, recipient.codeHash)) throw new ApiError(403, "invalid claim code");
     return { campaign, recipient };
   }
@@ -331,26 +429,61 @@ export class ClaimDropService {
     if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a claim for this recipient is already in progress");
     this._checkGlobalChainBudget(); // authenticated + chain-bound only
     this._inFlight.add(recipient.id);
+    const simulated = campaign.mode === "demo-simulated";
+    const claimedResponse = (txHash, persisted, reconciled = false) => ({
+      ok: true, status: "claimed", account: recipient.account,
+      amount: recipient.amount, asset: campaign.asset,
+      txHash, explorer: simulated || !txHash ? null : explorerTx(txHash), simulated,
+      persisted,
+      ...(reconciled ? { reconciled: true } : {}),
+      recipientSecret: recipientKp.secret(),
+      warning: `${persisted ? "" : "WARNING: your claim succeeded on-chain but saving it to disk FAILED — save your secret key and claim link now; they are your only record if the server restarts. "}Save your secret key now — it controls this account. Your claim link also remains a bearer credential: anyone with it can spend from this account, so keep it private or move funds to your own wallet.`,
+    });
+    const markClaimed = (txHash) => {
+      // Never overwrite a terminal status (claimed/reclaimed) from a race.
+      if (recipient.status === "pending") {
+        recipient.status = "claimed";
+        recipient.claimTx = txHash ?? recipient.claimTx;
+        recipient.claimedAt = new Date(nowMs).toISOString();
+      }
+      return this._trySave();
+    };
     let result;
     try {
       result = await this.chain.claim({ recipientKp, balanceId: recipient.balanceId, amount: recipient.amount });
     } catch (e) {
+      if (isQueueError(e)) {
+        this._inFlight.delete(recipient.id);
+        throw queueApiError(e);
+      }
+      if (isAmbiguousChainError(e)) {
+        // Second layer: balance/account check. Gone + funded = claimed, even
+        // though the submit response was lost. Never say "still pending".
+        let state = "unknown";
+        try {
+          state = (await this.chain.checkClaim?.({ recipient, amount: recipient.amount }))?.state ?? "unknown";
+        } catch { state = "unknown"; }
+        this._inFlight.delete(recipient.id);
+        if (state === "claimed") {
+          const persisted = markClaimed(e.txHash ?? null);
+          return claimedResponse(e.txHash ?? null, persisted, true);
+        }
+        throw new ApiError(502,
+          "claim outcome UNKNOWN — the transaction may have landed or may still land. Do not retry blindly: reopen your claim link in a minute; if it says already claimed, your funds are in your account",
+          {
+            detail: horizonErrorDetail(e), ambiguous: true,
+            txHash: e.txHash ?? null,
+            explorer: !simulated && e.txHash ? explorerTx(e.txHash) : null,
+            recipientSecret: recipientKp.secret(),
+          });
+      }
       this._inFlight.delete(recipient.id);
+      // Definitive failure (result codes / confirmed failed): still pending.
       throw new ApiError(502, "claim transaction failed on testnet — your claim is still pending, try again", { detail: horizonErrorDetail(e) });
     }
     this._inFlight.delete(recipient.id);
-    recipient.status = "claimed";
-    recipient.claimTx = result.txHash;
-    recipient.claimedAt = new Date(nowMs).toISOString();
-    this.store.save();
-    const simulated = campaign.mode === "demo-simulated";
-    return {
-      ok: true, status: "claimed", account: recipient.account,
-      amount: recipient.amount, asset: campaign.asset,
-      txHash: result.txHash, explorer: simulated ? null : explorerTx(result.txHash), simulated,
-      recipientSecret: recipientKp.secret(),
-      warning: "Save your secret key now — it controls this account. Your claim link also remains a bearer credential: anyone with it can spend from this account, so keep it private or move funds to your own wallet.",
-    };
+    const persisted = markClaimed(result.txHash);
+    return claimedResponse(result.txHash, persisted, result.reconciled === true);
   }
 
   async pay(input = {}) {
@@ -384,24 +517,59 @@ export class ClaimDropService {
     if (this._inFlight.has(recipient.id)) throw new ApiError(409, "a payment for this recipient is already in progress");
     this._checkGlobalChainBudget(); // authenticated + chain-bound only
     this._inFlight.add(recipient.id);
+    const simulated = campaign.mode === "demo-simulated";
+    const recordPayment = (txHash, status) => {
+      recipient.payments.push({
+        destination, amount: stroopsToAmount(stroops), stroops: stroops.toString(),
+        txHash: txHash ?? null, at: new Date(this.now()).toISOString(), status,
+      });
+      return this._trySave();
+    };
     let result;
     try {
       result = await this.chain.pay({ recipientKp, destination, amount: stroopsToAmount(stroops) });
     } catch (e) {
+      if (isQueueError(e)) throw queueApiError(e);
+      if (isAmbiguousChainError(e)) {
+        // Second layer: tx-hash lookup. Landed -> confirmed payment.
+        // Failed -> definitive, nothing recorded. Unknown -> record as
+        // "unknown" so the amount stays reserved and a blind retry cannot
+        // double-pay; the user is told the outcome is not known.
+        let outcome = "unknown";
+        try {
+          outcome = (await this.chain.txStatus?.(e.txHash))?.outcome ?? "unknown";
+        } catch { outcome = "unknown"; }
+        if (outcome === "landed") {
+          const persisted = recordPayment(e.txHash, "confirmed");
+          return {
+            ok: true, txHash: e.txHash, innerTxHash: e.innerTxHash ?? null,
+            explorer: simulated ? null : explorerTx(e.txHash), simulated,
+            persisted, reconciled: true,
+            note: "Payment confirmed on-chain after a lost response. Fee paid by sponsor via fee-bump — recipient XLM balance stays 0.",
+          };
+        }
+        if (outcome === "failed") {
+          throw new ApiError(502, "payment transaction failed on testnet (confirmed) — nothing was paid", { detail: horizonErrorDetail(e) });
+        }
+        const persisted = recordPayment(e.txHash ?? null, "unknown");
+        throw new ApiError(502,
+          "payment outcome UNKNOWN — it may have landed or may still land. It has been recorded as unknown and the amount is reserved so it cannot be paid twice; check the tx hash / destination before sending again",
+          {
+            detail: horizonErrorDetail(e), ambiguous: true, persisted,
+            txHash: e.txHash ?? null, innerTxHash: e.innerTxHash ?? null,
+            explorer: !simulated && e.txHash ? explorerTx(e.txHash) : null,
+          });
+      }
       throw new ApiError(502, "payment transaction failed on testnet", { detail: horizonErrorDetail(e) });
     } finally {
       this._inFlight.delete(recipient.id);
     }
-    recipient.payments.push({
-      destination, amount: stroopsToAmount(stroops), stroops: stroops.toString(),
-      txHash: result.txHash, at: new Date(this.now()).toISOString(),
-    });
-    this.store.save();
-    const simulated = campaign.mode === "demo-simulated";
+    const persisted = recordPayment(result.txHash, "confirmed");
     return {
       ok: true, txHash: result.txHash, innerTxHash: result.innerTxHash ?? null,
       explorer: simulated ? null : explorerTx(result.txHash), simulated,
-      note: "Fee paid by sponsor via fee-bump — recipient XLM balance stays 0.",
+      persisted,
+      note: `${persisted ? "" : "WARNING: payment succeeded on-chain but saving it to disk FAILED — keep the tx hash as your record. "}Fee paid by sponsor via fee-bump — recipient XLM balance stays 0.`,
     };
   }
 
@@ -415,28 +583,45 @@ export class ClaimDropService {
     if (!campaign) throw new ApiError(404, "campaign not found");
     const nowMs = this.now();
     const expiresAtMs = Date.parse(campaign.expiresAt);
-    const targets = [];
+    let targets = [];
     const skipped = [];
+    let inFlightSkipped = 0;
     for (const r of campaign.recipients) {
       if (recipientId && r.id !== recipientId) continue;
       const status = effectiveStatus(r, expiresAtMs, nowMs);
-      if (status === "expired" && canTransition(r.status, "reclaimed")) targets.push(r);
-      else skipped.push({ recipientId: r.id, reason: status === "pending" ? "not expired yet" : `status is ${status}` });
+      if (status === "expired" && canTransition(r.status, "reclaimed")) {
+        // Shared per-recipient guard with claim/pay: a claim that started
+        // before expiry and is still in flight must never race a reclaim of
+        // the same balance.
+        if (this._inFlight.has(r.id)) {
+          inFlightSkipped++;
+          skipped.push({ recipientId: r.id, reason: "a claim/reclaim for this recipient is in progress — retry reclaim shortly" });
+        } else targets.push(r);
+      } else skipped.push({ recipientId: r.id, reason: status === "pending" ? "not expired yet" : `status is ${status}` });
     }
     if (recipientId && !targets.length && !skipped.length) throw new ApiError(404, "recipient not found");
-    let results = [];
+    if (!targets.length && inFlightSkipped > 0) {
+      throw new ApiError(409, "a claim/reclaim for this recipient is already in progress");
+    }
+    let persisted = true;
     if (targets.length) {
       // Guard concurrent reclaims of the same campaign: duplicates each submit
       // an on-chain reclaim (all but one fail, sponsor still pays the fee).
       const guardKey = `reclaim:${campaign.id}`;
       if (this._inFlight.has(guardKey)) throw new ApiError(409, "a reclaim for this campaign is already in progress");
+      // Claim the per-recipient guards synchronously (no await between check
+      // and add) so a concurrent claim cannot slip in.
       this._inFlight.add(guardKey);
+      for (const r of targets) this._inFlight.add(r.id);
+      let results;
       try {
         results = await this.chain.reclaim(targets.map((r) => r.balanceId));
       } catch (e) {
+        if (isQueueError(e)) throw queueApiError(e);
         throw new ApiError(502, "reclaim transaction failed on testnet — nothing marked reclaimed", { detail: horizonErrorDetail(e) });
       } finally {
         this._inFlight.delete(guardKey);
+        for (const r of targets) this._inFlight.delete(r.id);
       }
       const byBalance = new Map(results.map((x) => [x.balanceId, x]));
       const done = [];
@@ -449,17 +634,25 @@ export class ClaimDropService {
           skipped.push({ recipientId: r.id, reason: "reclaim failed on testnet — retry" });
           continue;
         }
+        // Never overwrite claimed (or any terminal status) with reclaimed:
+        // if the recipient claimed while this reclaim was in flight, the
+        // claim is the truth on-chain.
+        if (r.status !== "pending") {
+          skipped.push({ recipientId: r.id, reason: `status is ${r.status} — not overwritten` });
+          continue;
+        }
         r.status = "reclaimed";
         r.reclaimTx = res.txHash ?? null;
         r.reclaimedAt = new Date(nowMs).toISOString();
         done.push(r);
       }
-      this.store.save();
-      targets.length = 0; targets.push(...done);
+      persisted = this._trySave();
+      targets = done;
     }
     const simulated = campaign.mode === "demo-simulated";
     return {
-      ok: true, simulated,
+      ok: true, simulated, persisted,
+      ...(persisted ? {} : { warning: "WARNING: reclaim succeeded on-chain but saving to disk FAILED — keep the tx hashes as your record." }),
       reclaimed: targets.map((r) => ({
         recipientId: r.id, txHash: r.reclaimTx,
         explorer: simulated || !r.reclaimTx ? null : explorerTx(r.reclaimTx),

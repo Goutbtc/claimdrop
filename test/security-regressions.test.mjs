@@ -68,9 +68,12 @@ test("M3: limiter key spray cannot evict/reset an established bucket", () => {
   assert.equal(rl.check("victim").ok, false); // victim at limit
   for (let i = 0; i < 50; i++) rl.check(`spray-${i}`);
   assert.equal(rl.check("victim").ok, false, "spray must not reset the victim bucket");
-  assert.ok(rl.hits.size <= 6, "map stays bounded (maxKeys + overflow bucket)");
-  // Sprayed keys collectively hit the overflow limit.
-  assert.equal(rl.check("spray-new").ok, false);
+  assert.ok(rl.hits.size <= 5, "map stays bounded at maxKeys");
+  // Overflow-bucket DoS fix: a NEW legitimate key after spray gets its own
+  // bucket (evicting a 1-hit spray key) instead of sharing a locked-out
+  // overflow bucket. Blocked buckets are never evicted (victim above).
+  assert.equal(rl.check("legit-new").ok, true);
+  assert.equal(rl.check("victim").ok, false, "victim still blocked after evictions");
   // After the window passes, stale keys are swept and normal service resumes.
   t += 61_000;
   assert.equal(rl.check("fresh").ok, true);

@@ -159,12 +159,57 @@ test("H3+M3: ADMIN_TOKEN gates sender endpoints; failed attempts throttled", asy
   assert.equal((await request(port, { path: `/api/campaigns/${created.json.campaign.id}`, headers: auth })).status, 200);
 
   // 4 failures so far (list x2, create, detail); 16 more reach the
-  // 20-failure throttle, then even the correct token is 429 for this IP
-  // until the window passes.
+  // 20-failure throttle. Further WRONG tokens get 429, but a CORRECT token
+  // is never throttled (failure spray must not lock the real admin out).
   for (let i = 0; i < 16; i++) {
     assert.equal((await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } })).status, 401);
   }
-  const throttled = await request(port, { path: "/api/campaigns", headers: auth });
+  const throttled = await request(port, { path: "/api/campaigns", headers: { "x-admin-token": "wrong" } });
   assert.equal(throttled.status, 429);
   assert.ok(throttled.json.retryAfterSeconds >= 1);
+  assert.equal((await request(port, { path: "/api/campaigns", headers: auth })).status, 200,
+    "correct admin token must never be throttled");
+});
+
+test("malformed % campaign id is 400 not 500; favicon served", async (t) => {
+  const { port } = await startServer(t, {});
+  const bad = await request(port, { path: "/api/campaigns/cmp_%E0%A4%A" });
+  assert.equal(bad.status, 400, bad.text);
+  const badShare = await request(port, { path: "/api/campaigns/%zz/share-card" });
+  assert.equal(badShare.status, 400, badShare.text);
+  const fav = await request(port, { path: "/favicon.ico" });
+  assert.equal(fav.status, 200);
+  assert.match(fav.headers["content-type"], /image\/svg/);
+});
+
+test("TRUST_PROXY: X-Forwarded-For last entry is the rate-limit identity", async (t) => {
+  const { port } = await startServer(t, {
+    HOST: "0.0.0.0", ADMIN_TOKEN: "test-token-123", TRUST_PROXY: "1",
+  });
+  // 20 failures with varying spoofed first entries, same last entry.
+  for (let i = 0; i < 20; i++) {
+    const r = await request(port, {
+      path: "/api/campaigns",
+      headers: { "x-admin-token": "wrong", "x-forwarded-for": `10.0.0.${i}, 2.2.2.2` },
+    });
+    assert.equal(r.status, 401, `failure ${i}`);
+  }
+  // Same last entry (new spoofed first) -> throttled: first entry ignored.
+  const throttled = await request(port, {
+    path: "/api/campaigns",
+    headers: { "x-admin-token": "wrong", "x-forwarded-for": "9.9.9.9, 2.2.2.2" },
+  });
+  assert.equal(throttled.status, 429);
+  // Different last entry -> different identity, not throttled.
+  const other = await request(port, {
+    path: "/api/campaigns",
+    headers: { "x-admin-token": "wrong", "x-forwarded-for": "9.9.9.9, 3.3.3.3" },
+  });
+  assert.equal(other.status, 401);
+  // Correct token from the throttled identity still works.
+  const ok = await request(port, {
+    path: "/api/campaigns",
+    headers: { "x-admin-token": "test-token-123", "x-forwarded-for": "9.9.9.9, 2.2.2.2" },
+  });
+  assert.equal(ok.status, 200);
 });

@@ -57,6 +57,7 @@ export function summarizeCampaign(campaign, nowMs) {
     asset: campaign.asset,
     createdAt: campaign.createdAt,
     expiresAt: campaign.expiresAt,
+    ...(campaign.partial ? { partial: true } : {}),
     ...counts,
     totalAmount: stroopsToAmount(totalStroops),
     claimedAmount: stroopsToAmount(claimedStroops),

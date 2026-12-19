@@ -231,7 +231,7 @@ async function viewDashboard(token = routeSeq) {
   try { campaigns = await api.campaigns(); }
   catch (e) {
     if (!isCurrent(token)) return;
-    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewDashboard(t)); return; }
+    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewDashboard(t), e); return; }
     const [t, b] = describeError(e);
     app.innerHTML = errorBox(t, b, 'Try again');
     bindRetry((t2) => viewDashboard(t2));
@@ -560,13 +560,13 @@ function viewCreate(saved = null, token = routeSeq) {
     createBtn.textContent = 'Creating…';
     const formState = { name, csv: csvEl.value, asset: $('#f-asset').value, expiry: $('#f-expiry').value };
     try {
-      const { campaign, recipients } = await api.createCampaign({
+      const { campaign, recipients, ...createExtra } = await api.createCampaign({
         title: name, csv: csvEl.value, assetCode: formState.asset,
         expiryDays: Number(formState.expiry), recipients: parsed.recipients,
       });
       createdLinks.set(campaign.id, recipients);
       if (!isCurrent(token)) { toast('Campaign created — open it from the dashboard for its links.'); refreshStatus(); return; }
-      viewCreated(campaign, recipients, token);
+      viewCreated(campaign, recipients, token, createExtra);
     } catch (err) {
       creating = false;
       if (!isCurrent(token)) return;
@@ -574,7 +574,34 @@ function viewCreate(saved = null, token = routeSeq) {
         /* Preserve the whole form across the admin gate (re-read live fields
          * in case they were edited while the request was in flight). */
         const live = { name: $('#f-name').value, csv: csvEl.value, asset: $('#f-asset').value, expiry: $('#f-expiry').value };
-        viewAdminToken((t) => viewCreate(live, t));
+        viewAdminToken((t) => viewCreate(live, t), err);
+        return;
+      }
+      if (err.data && err.data.ambiguous && Array.isArray(err.data.recipients)) {
+        /* Recovery screen: balances may exist on-chain; codes shown once here
+         * are the only record. Never silently discard them. */
+        const recips = err.data.recipients;
+        app.innerHTML = `
+          <p class="eyebrow">Campaign creation · outcome unknown</p>
+          <h1>Check before re-creating.</h1>
+          <div class="error-list" role="alert" style="margin-bottom:18px">${esc(err.message)}
+            ${err.data.txHash ? `<br>Tx: <span class="hash">${esc(err.data.txHash)}</span>` : ''}</div>
+          <section class="panel">
+            <div class="row spread" style="margin-bottom:12px">
+              <h2 style="margin:0">Recovery codes — copy now</h2>
+              <button type="button" class="btn small primary" id="btn-copy-recovery">Copy all</button>
+            </div>
+            <div class="table-wrap"><table aria-label="Recovery codes">
+              <thead><tr><th>Name</th><th class="r">Amount</th><th>Claim code</th><th>Account</th></tr></thead>
+              <tbody>${recips.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
+                <td class="r num">${esc(r.amount)}</td>
+                <td><span class="hash">${esc(r.claimCode)}</span></td>
+                <td><span class="hash">${esc(shortAcct(r.account))}</span></td></tr>`).join('')}</tbody>
+            </table></div>
+            <p class="small muted" style="margin-top:14px">If the tx landed, these balances exist on-chain but the campaign was not saved — keep this list and check the tx on the explorer before creating anything again.</p>
+          </section>`;
+        $('#btn-copy-recovery').addEventListener('click', () => copyText(
+          recips.map((r) => `${r.name}: ${r.claimCode} (${r.account})`).join('\n'), 'Recovery codes copied'));
         return;
       }
       const [t, b] = describeError(err);
@@ -588,17 +615,21 @@ function viewCreate(saved = null, token = routeSeq) {
 }
 
 /* ---- one-time claim links (returned once by the API, never again) ---- */
-function viewCreated(c, recipients, token = routeSeq) {
+function viewCreated(c, recipients, token = routeSeq, extra = {}) {
   if (!isCurrent(token)) return;
   setActiveNav('create');
   const withLinks = recipients.filter((r) => r.claimUrl);
   app.innerHTML = `
     <p class="eyebrow">Campaign created · ${esc(c.mode)}</p>
-    <h1>${esc(c.name)} is live.</h1>
+    <h1>${esc(c.name)} is ${extra.partial ? 'partially live' : 'live'}.</h1>
     <p class="lede">${fmtAmt(c.totalAmount)} ${esc(c.asset)} locked · ${recipients.length}
     ${recipients.length === 1 ? 'person' : 'people'} · expires <b>${fmtDate(c.expiresAt)}</b></p>
     <div class="warn-note" style="margin-bottom:18px" role="alert"><b>Copy now — shown once.</b>
       Server stores only hashes. Link = money: send privately.</div>
+    ${extra.partial ? `<div class="error-list" style="margin-bottom:18px" role="alert"><b>Partial campaign.</b>
+      ${esc(extra.warning || 'Only some balances were created.')}
+      ${extra.notCreated && extra.notCreated.length ? `<br>Not created: ${extra.notCreated.map((r) => esc(r.name)).join(', ')}.` : ''}</div>`
+    : extra.persisted === false ? `<div class="error-list" style="margin-bottom:18px" role="alert">${esc(extra.warning || 'Saving to disk failed — copy every link now.')}</div>` : ''}
     <section class="panel">
       <div class="row spread" style="margin-bottom:12px">
         <h2 style="margin:0">Claim links</h2>
@@ -624,11 +655,22 @@ function viewCreated(c, recipients, token = routeSeq) {
 }
 
 /* ---- admin token gate (only when server sets ADMIN_TOKEN) ---- */
-function viewAdminToken(retry) {
+function viewAdminToken(retry, cause = null) {
   const token = routeSeq;
+  /* Hosted demo without ADMIN_TOKEN: list/detail/reclaim are DISABLED on
+   * purpose (they would expose every sender's recipient names/contacts) —
+   * no token exists to enter. Say so, and point at what does work. */
+  const disabledOnHost = cause && /set ADMIN_TOKEN/i.test(cause.message || '');
   app.innerHTML = `<div class="claim-wrap"><form class="panel state-box" id="token-form" style="text-align:left">
-    <h2>Admin token</h2>
-    <p class="muted lede">Sender pages are protected. Token stays in this tab only.</p>
+    <h2>${disabledOnHost ? 'Dashboard locked on this hosted demo' : 'Admin token'}</h2>
+    ${disabledOnHost ? `<p class="muted">Campaign list, detail and reclaim are disabled here because the operator has not set <code>ADMIN_TOKEN</code> — those pages show recipient names and contacts, so they are never public. There is no token to enter unless you operate this server.</p>
+    <p class="muted">You can still run the full flow: create a campaign (claim links are shown once, to you) and check the on-chain proof.</p>
+    <div class="row" style="margin:16px 0">
+      <a class="btn primary" href="#/create">＋ New campaign</a>
+      <a class="btn" href="#/proof">On-chain proof</a>
+    </div>
+    <p class="small dim">Operator? Set <code>ADMIN_TOKEN</code> on the server, then enter it below.</p>`
+    : '<p class="muted lede">Sender pages are protected. Token stays in this tab only.</p>'}
     <label class="field"><span>Admin token</span>
       <input type="password" id="f-token" autocomplete="off" style="width:100%;background:var(--panel-2);border:1px solid var(--line-strong);border-radius:11px;color:var(--text);padding:11px 13px"></label>
     <button class="btn primary big" type="submit">Unlock</button>
@@ -782,7 +824,7 @@ async function viewCampaign(id, token = routeSeq) {
   try { c = await api.campaign(id); }
   catch (e) {
     if (!isCurrent(token)) return;
-    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewCampaign(id, t)); return; }
+    if (e.status === 401 || e.status === 403) { viewAdminToken((t) => viewCampaign(id, t), e); return; }
     const [t, b] = describeError(e);
     app.innerHTML = errorBox(t, b, 'Try again');
     bindRetry((t2) => viewCampaign(id, t2));
@@ -982,12 +1024,22 @@ function parseClaimPaste(raw) {
     const code = safeDecode(pathCode[1]);
     return code ? { ref: { code } } : { error: 'That link looks damaged — open the original, exactly as sent.' };
   }
+  if (/^cd_[A-Za-z0-9_-]+$/.test(v)) {
+    return { error: 'That is only the claim code — it cannot locate your payment by itself. Paste the FULL claim link (it contains c=…, r=… and k=…), exactly as sent.' };
+  }
   if (/^[A-Za-z0-9][A-Za-z0-9._~-]{2,255}$/.test(v)) return { ref: { code: v } };
   return { error: 'That doesn’t look like a claim link or code. Paste the whole link, exactly as sent.' };
 }
 
 let countdownTimer = null;
 async function viewClaim(ref, token = routeSeq) {
+  if (ref && ref.code && !ref.campaignId && /^cd_/.test(ref.code) && !state.mock) {
+    app.innerHTML = `<div class="claim-wrap">${errorBox('Full link needed',
+      'That is only the claim code — it cannot locate your payment by itself. Open the full claim link (contains c=…, r=… and k=…), exactly as sent.',
+      'Paste the full link')}</div>`;
+    bindRetry((t) => { if (location.hash !== '#/claim') location.hash = '#/claim'; else viewClaim(null, t); });
+    return;
+  }
   if (!ref || !ref.code) {
     app.innerHTML = `
       <div class="claim-wrap">
@@ -1171,11 +1223,14 @@ async function viewClaim(ref, token = routeSeq) {
         out.innerHTML = `<div class="ok-note" style="margin-top:14px"><b>Sent ${esc(stroopsToText(stroops))} ${esc(preview.asset)}.</b>
           Fee-bump covered fee; XLM still 0.
           ${explorerLink(r.explorer) ? `<br><a class="hash" href="${esc(explorerLink(r.explorer))}" target="_blank" rel="noopener">tx ${esc(shortHash(r.txHash))} ↗</a>`
-            : `<br><span class="hash">tx ${esc(shortHash(r.txHash))} (simulated)</span>`}</div>`;
+            : `<br><span class="hash">tx ${esc(shortHash(r.txHash))} (simulated)</span>`}
+          ${r.persisted === false ? `<br><b>${esc(r.note || 'Saving to disk failed — keep the tx hash.')}</b>` : ''}</div>`;
         destEl.value = ''; amtEl.value = ''; /* clear so a stray re-submit can't re-send */
       } catch (err) {
         if (!isCurrent(token) || !out.isConnected) return;
-        const [t, b] = describeError(err);
+        const [t, b] = err.data && err.data.ambiguous
+          ? ['Outcome unknown', `${err.message}${err.data.txHash ? ` Tx: ${err.data.txHash}` : ''}`]
+          : describeError(err);
         out.innerHTML = `<div class="error-list" role="alert"><b>${esc(t)}.</b> ${esc(b)}</div>`;
       } finally {
         paying = false;
@@ -1217,9 +1272,13 @@ async function viewClaim(ref, token = routeSeq) {
       clearInterval(stepTimer);
       claiming = false;
       if (!isCurrent(token)) return;
-      const [t, b] = e.status === 502
-        ? ['Chain rejected claim', `${e.message} Still pending — safe to retry.`]
-        : describeError(e);
+      const [t, b] = e.data && e.data.ambiguous
+        ? ['Outcome unknown', `${e.message}${e.data.recipientSecret ? ` Save your secret key now: ${e.data.recipientSecret}` : ''}${e.data.txHash ? ` Tx: ${e.data.txHash}` : ''}`]
+        : e.status === 503
+          ? ['Server busy', e.message]
+          : e.status === 502
+            ? ['Chain rejected claim', `${e.message} Still pending — safe to retry.`]
+            : describeError(e);
       renderClaim(p, 'ready', null, `${t}. ${b}`);
     }
   }

@@ -25,6 +25,28 @@
 
 export const state = { mock: false, mode: null, network: 'testnet', liveSeen: false };
 const TIMEOUT_MS = 6000;
+/* Mutation timeouts must exceed the server's bounded worst case, or the
+ * client gives up while the server legitimately finishes — the exact
+ * ambiguous-outcome trap. Server bound per tx: queue wait <=60s + 3 attempts
+ * x (15s load + 60s submit) + ~20s Horizon reconciliation polling (+15s
+ * fee/recipient loads) ~= 365s. Claim/pay get 420s; create scales per
+ * 50-recipient batch; reclaim (batch + possible singles fallback) 660s.
+ * If a mutation still times out, the outcome is UNKNOWN and the UI says to
+ * check current state before any retry. */
+export const MUTATION_TIMEOUTS = {
+  createPerBatchMs: 420_000,
+  claimMs: 420_000,
+  payMs: 420_000,
+  reclaimMs: 660_000,
+};
+/* Hosted origin = real http(s) host that is not localhost. There, a server
+ * is expected to exist (cold start can take tens of seconds): probe health
+ * longer/with retries, and NEVER mock-mutate — a fake demo success on the
+ * live demo would tell a judge funds moved when nothing happened. */
+export function isHostedOrigin(loc = globalThis.location) {
+  if (!loc || (loc.protocol !== 'http:' && loc.protocol !== 'https:')) return false;
+  return !['localhost', '127.0.0.1', '::1', '[::1]'].includes(String(loc.hostname || '').toLowerCase());
+}
 const listeners = new Set();
 export function onMockChange(fn) { listeners.add(fn); }
 function setMock(v) { if (state.mock !== v) { state.mock = v; listeners.forEach((f) => f(v)); } }
@@ -124,6 +146,7 @@ function normCampaign(c = {}, recipients = null) {
     recipientCount: count(c.total ?? c.recipientCount ?? (recips ? recips.length : 0)),
     claimedCount: count(c.claimed ?? countStatus('claimed') ?? 0),
     pendingCount: pending, expiredCount: expired,
+    partial: c.partial === true,
     reclaimedCount: count(c.reclaimed ?? countStatus('reclaimed') ?? 0),
     status: pending > 0 ? 'active' : expired > 0 ? 'closing' : 'complete',
     recipients: recips,
@@ -138,7 +161,7 @@ const normClaim = (d = {}) => ({
   recipientSecret: str(d.recipientSecret), warning: str(d.warning),
 });
 
-async function withFallback(realFn, mockFn, { mutation = false, health = false } = {}) {
+async function withFallback(realFn, mockFn, { mutation = false, health = false, label = 'action' } = {}) {
   if (mutation && !state.liveSeen) {
     /* Demo detection BEFORE sending anything: probe health first (also
      * re-probes in mock mode, in case a server has since come up). If no
@@ -146,12 +169,19 @@ async function withFallback(realFn, mockFn, { mutation = false, health = false }
      * if one answers, the real mutation below must never mock-succeed. */
     try { await api.health(); } catch { /* http error = server exists; liveSeen set */ }
   }
-  if (mutation && state.mock) return mockFn();
+  if (mutation && state.mock) {
+    if (isHostedOrigin()) {
+      const err = new Error('Server unreachable — nothing was submitted. This is the hosted demo, so no demo/mock result was faked. Wait for the server to wake up, then check the current state before retrying.');
+      err.kind = 'unreachable';
+      throw err;
+    }
+    return mockFn();
+  }
   try { const out = await realFn(); markLive(); return out; }
   catch (e) {
     if (e.kind === 'unreachable') {
       if (mutation) {
-        const err = new Error('Connection lost — outcome unknown. It may or may not have gone through. Check the current state before retrying; do not submit again blindly.');
+        const err = new Error(`Connection lost during ${label} — outcome UNKNOWN. It may or may not have gone through. Check the current state first (dashboard / reopen the claim link: "already claimed" means it landed) and do not submit again blindly.`);
         err.kind = 'unknown';
         throw err;
       }
@@ -172,7 +202,20 @@ async function withFallback(realFn, mockFn, { mutation = false, health = false }
 export const api = {
   health: () => withFallback(
     async () => {
-      const d = await request('/api/health');
+      /* Cold-start tolerant on hosted origins: longer probe + retries
+       * before concluding demo mode. Local/static review stays snappy. */
+      const hosted = isHostedOrigin();
+      const attempts = hosted ? 3 : 1;
+      let d;
+      for (let i = 1; ; i++) {
+        try {
+          d = await request('/api/health', { timeout: hosted ? 20_000 : TIMEOUT_MS });
+          break;
+        } catch (e) {
+          if (e.kind !== 'unreachable' || i >= attempts) throw e;
+          await new Promise((r) => setTimeout(r, i * 1500));
+        }
+      }
       state.mode = str(d.mode, 'demo-simulated'); state.network = str(d.network, 'testnet');
       return { ok: d.ok !== false, mode: state.mode, network: state.network, asset: assetCode(d.asset), sponsor: d.sponsor || null, autoSponsor: d.autoSponsor === true, caps: normCaps(d.caps) };
     },
@@ -197,19 +240,32 @@ export const api = {
   /* payload: {title, csv, expiryDays, assetCode, recipients(for mock only)} */
   createCampaign: ({ recipients, ...payload }) => withFallback(
     async () => {
-      const d = await request('/api/campaigns', { method: 'POST', body: JSON.stringify(payload), timeout: 60000 });
-      return { campaign: normCampaign(d.campaign || {}, d.recipients), recipients: (d.recipients || []).map(normRecipient) };
+      const batches = Math.max(1, Math.ceil((recipients?.length || 1) / 50));
+      const d = await request('/api/campaigns', {
+        method: 'POST', body: JSON.stringify(payload),
+        timeout: batches * MUTATION_TIMEOUTS.createPerBatchMs,
+      });
+      return {
+        campaign: normCampaign(d.campaign || {}, d.recipients),
+        recipients: (d.recipients || []).map(normRecipient),
+        partial: d.partial === true,
+        persisted: d.persisted !== false,
+        failedCount: count(d.failedCount),
+        notCreated: Array.isArray(d.notCreated) ? d.notCreated : [],
+        warning: str(d.warning),
+      };
     },
     () => mockCreate(payload, recipients || []),
-    { mutation: true },
+    { mutation: true, label: 'campaign creation' },
   ),
 
   reclaim: (id, recipientId) => withFallback(
     async () => request(`/api/campaigns/${encodeURIComponent(id)}/reclaim`, {
-      method: 'POST', body: JSON.stringify(recipientId ? { recipientId } : {}), timeout: 60000,
+      method: 'POST', body: JSON.stringify(recipientId ? { recipientId } : {}),
+      timeout: MUTATION_TIMEOUTS.reclaimMs,
     }),
     () => mockReclaim(id),
-    { mutation: true },
+    { mutation: true, label: 'reclaim' },
   ),
 
   claimPreview: (ref) => withFallback(
@@ -218,18 +274,22 @@ export const api = {
   ),
 
   claimExecute: (ref) => withFallback(
-    async () => normClaim(await request('/api/claim', { method: 'POST', body: JSON.stringify(ref), timeout: 90000 })),
+    async () => normClaim(await request('/api/claim', { method: 'POST', body: JSON.stringify(ref), timeout: MUTATION_TIMEOUTS.claimMs })),
     () => mockClaimExecute(ref),
-    { mutation: true },
+    { mutation: true, label: 'claim' },
   ),
 
   pay: (ref) => withFallback(
     async () => {
-      const d = await request('/api/pay', { method: 'POST', body: JSON.stringify(ref), timeout: 90000 });
-      return { txHash: str(d.txHash), innerTxHash: str(d.innerTxHash), explorer: safeExplorerUrl(d.explorer), simulated: d.simulated === true };
+      const d = await request('/api/pay', { method: 'POST', body: JSON.stringify(ref), timeout: MUTATION_TIMEOUTS.payMs });
+      return {
+        txHash: str(d.txHash), innerTxHash: str(d.innerTxHash),
+        explorer: safeExplorerUrl(d.explorer), simulated: d.simulated === true,
+        persisted: d.persisted !== false, reconciled: d.reconciled === true, note: str(d.note),
+      };
     },
     async () => { await sleep(1400); return { txHash: fakeHash(77), innerTxHash: fakeHash(78), explorer: null, simulated: true }; },
-    { mutation: true },
+    { mutation: true, label: 'payment' },
   ),
 
   proof: () => withFallback(

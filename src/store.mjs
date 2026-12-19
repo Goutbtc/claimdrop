@@ -74,7 +74,13 @@ function validateCampaign(raw) {
           || !isNullableStr(p.txHash, 128) || !isStr(p.at, 40)) {
         return { reason: "payment entry malformed" };
       }
-      payments.push({ destination: p.destination, amount: p.amount, stroops: p.stroops, txHash: p.txHash ?? null, at: p.at });
+      // status: "confirmed" (default, incl. legacy rows) or "unknown" for an
+      // ambiguous pay that may have landed — counted against the balance so
+      // it can never be double-spent by a blind retry.
+      if (p.status !== undefined && p.status !== "confirmed" && p.status !== "unknown") {
+        return { reason: "payment status malformed" };
+      }
+      payments.push({ destination: p.destination, amount: p.amount, stroops: p.stroops, txHash: p.txHash ?? null, at: p.at, status: p.status ?? "confirmed" });
     }
     recipients.push({
       id: r.id, name: r.name, contact: r.contact, amount: r.amount, stroops: r.stroops,
@@ -85,9 +91,11 @@ function validateCampaign(raw) {
       payments,
     });
   }
+  if (raw.partial !== undefined && typeof raw.partial !== "boolean") return { reason: "partial flag malformed" };
   return {
     campaign: {
       id: raw.id, title: raw.title, mode: raw.mode,
+      ...(raw.partial ? { partial: true } : {}),
       asset: { code: raw.asset.code, issuer: raw.asset.issuer ?? null },
       createdAt: raw.createdAt, expiresAt: raw.expiresAt, recipients,
     },

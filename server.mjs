@@ -109,17 +109,19 @@ async function readJsonBody(req) {
 const adminFailLimiter = new RateLimiter({ limit: 20, windowMs: 10 * 60_000 });
 
 function checkAdminToken(req) {
+  // Evaluate the token FIRST: a correct token is never throttled (an attacker
+  // spraying failures from a shared IP must not lock the real admin out).
+  // Only failures count, and only failures get 429 once over the limit.
+  const given = Buffer.from(String(req.headers["x-admin-token"] ?? ""));
+  const expected = Buffer.from(ADMIN_TOKEN);
+  if (given.length === expected.length && crypto.timingSafeEqual(given, expected)) return;
   const ip = clientIp(req);
   const throttle = adminFailLimiter.peek(`admin:${ip}`);
   if (!throttle.ok) {
     throw new ApiError(429, "too many failed admin attempts — wait and try again", { retryAfterSeconds: throttle.retryAfterSeconds });
   }
-  const given = Buffer.from(String(req.headers["x-admin-token"] ?? ""));
-  const expected = Buffer.from(ADMIN_TOKEN);
-  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
-    adminFailLimiter.check(`admin:${ip}`); // count the failure
-    throw new ApiError(401, "missing or wrong x-admin-token");
-  }
+  adminFailLimiter.check(`admin:${ip}`); // count the failure
+  throw new ApiError(401, "missing or wrong x-admin-token");
 }
 
 // list/detail/reclaim: expose recipient names/contacts (PII), so on any
@@ -146,7 +148,12 @@ function clientIp(req) {
   // to X-Forwarded-For — only set it when a trusted proxy sets that header,
   // otherwise clients can spoof it to dodge per-IP limits (global caps remain).
   if (process.env.TRUST_PROXY === "1") {
-    const xff = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim().slice(0, 64);
+    // Take the LAST entry: the trusted proxy appends the client it actually
+    // saw; earlier entries are client-supplied and spoofable (taking the
+    // first let anyone mint a fresh rate-limit identity per request).
+    const parts = String(req.headers["x-forwarded-for"] ?? "").split(",")
+      .map((v) => v.trim()).filter(Boolean);
+    const xff = (parts[parts.length - 1] ?? "").slice(0, 64);
     if (xff) return xff;
   }
   return req.socket.remoteAddress ?? "unknown";
@@ -191,7 +198,12 @@ async function handleApi(req, res, url) {
     }
     // Exact segment counts: /api/campaigns/:id/share-card/extra is not a route.
     if (parts[0] === "api" && parts[1] === "campaigns" && parts[2]) {
-      const id = decodeURIComponent(parts[2]);
+      let id;
+      try {
+        id = decodeURIComponent(parts[2]);
+      } catch {
+        throw new ApiError(400, "malformed campaign id in URL");
+      }
       if (method === "GET" && parts.length === 3) { requireAdmin(req); return sendJson(res, 200, service.getCampaign(id)); }
       if (method === "GET" && parts.length === 4 && parts[3] === "share-card") return sendJson(res, 200, service.shareCard(id));
       if (method === "POST" && parts.length === 4 && parts[3] === "reclaim") {
@@ -229,6 +241,11 @@ function handleStatic(req, res, url) {
   }
   if (pathname.includes("\0")) return sendJson(res, 400, { error: "malformed URL" });
   if (pathname === "/") pathname = "/index.html";
+  if (pathname === "/favicon.ico" || pathname === "/favicon.svg") {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2dd4bf"/><stop offset=".55" stop-color="#38bdf8"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><rect x="3" y="3" width="58" height="58" rx="14" fill="#060a12" stroke="url(#g)" stroke-width="3"/><path d="M14 27a18 13 0 0 1 36 0c-4-3-8-3-12 0-4-3-8-3-12 0-4-3-8-3-12 0Z" fill="url(#g)"/><path d="M32 40c3.4 4 5 6.6 5 9a5 5 0 1 1-10 0c0-2.4 1.6-5 5-9Z" fill="#a78bfa"/></svg>`;
+    res.writeHead(200, { "Content-Type": "image/svg+xml", "Content-Length": Buffer.byteLength(svg), "Cache-Control": "public, max-age=86400", ...SECURITY_HEADERS });
+    return res.end(req.method === "HEAD" ? undefined : svg);
+  }
   const filePath = path.normalize(path.join(PUBLIC_DIR, pathname));
   if (!filePath.startsWith(PUBLIC_DIR + path.sep) && filePath !== PUBLIC_DIR) {
     return sendJson(res, 403, { error: "forbidden" });
